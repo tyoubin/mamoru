@@ -31,13 +31,14 @@ DEFAULT_RECORDINGS_DIR = "./recordings"
 DEFAULT_FFMPEG_BIN = "ffmpeg"
 DEFAULT_FFMPEG_INPUT_ARGS = "-rtsp_transport tcp -timeout 10000000"
 # RTSP streams occasionally deliver packets with an unset PTS. The setts
-# bitstream filter (FFmpeg 4.4+) fills the PTS from DTS before muxing so
-# Matroska does not warn about missing timestamps. Commas are escaped for
-# FFmpeg's filter parser; single quotes keep them intact through shlex.split().
+# bitstream filter (FFmpeg 4.4+) fills the PTS from DTS before muxing.
+# Commas are escaped for FFmpeg's filter parser; single quotes keep them
+# intact through shlex.split().
 TIMESTAMP_FIX_BSF = r"setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)"
 DEFAULT_FFMPEG_OUTPUT_ARGS = (
     "-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero "
-    f"-bsf:v '{TIMESTAMP_FIX_BSF}' -bsf:a '{TIMESTAMP_FIX_BSF}'"
+    f"-bsf:v '{TIMESTAMP_FIX_BSF}' -bsf:a '{TIMESTAMP_FIX_BSF}' "
+    "-movflags +faststart"
 )
 DEFAULT_VIDEO_ENCODER = "auto"
 # Encoder-agnostic quality scale (1-100, higher is better). VideoToolbox uses
@@ -513,6 +514,7 @@ def build_encoder_args(encoder: str, quality: int) -> tuple[list[str], list[str]
         "-avoid_negative_ts", "make_zero",
         "-bsf:v", TIMESTAMP_FIX_BSF,
         "-bsf:a", TIMESTAMP_FIX_BSF,
+        "-movflags", "+faststart",
     ]
     return pre_input_args, output_args
 
@@ -561,10 +563,10 @@ def build_ffmpeg_command(
 def next_output_path(out_dir: Path, camera_name: str, now: Optional[datetime] = None) -> Path:
     timestamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
     base = f"{camera_name}_{timestamp}"
-    candidate = out_dir / f"{base}.mkv"
+    candidate = out_dir / f"{base}.mov"
     suffix = 1
     while candidate.exists():
-        candidate = out_dir / f"{base}_{suffix}.mkv"
+        candidate = out_dir / f"{base}_{suffix}.mov"
         suffix += 1
     return candidate
 
@@ -616,7 +618,10 @@ class RecordingQuota:
                         continue
                     size = stat_result.st_size
                     total_bytes += size
-                    if file_path.suffix.lower() == ".mkv" and file_path not in self._active_paths:
+                    if (
+                        file_path.suffix.lower() in {".mov", ".mp4", ".mkv"}
+                        and file_path not in self._active_paths
+                    ):
                         recordings.append((stat_result.st_mtime_ns, file_path, size))
                 if scan_errors:
                     break

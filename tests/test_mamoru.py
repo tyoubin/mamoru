@@ -291,10 +291,10 @@ class UtilityTests(unittest.TestCase):
             out = Path(tmp)
             now = datetime(2026, 12, 24, 8, 0, 0)
             first = mamoru.next_output_path(out, "camera-01", now)
-            self.assertEqual(first.name, "camera-01_20261224_080000.mkv")
+            self.assertEqual(first.name, "camera-01_20261224_080000.mov")
             first.write_bytes(b"x")
             second = mamoru.next_output_path(out, "camera-01", now)
-            self.assertEqual(second.name, "camera-01_20261224_080000_1.mkv")
+            self.assertEqual(second.name, "camera-01_20261224_080000_1.mov")
 
     def test_ffmpeg_command_uses_segment_copy_and_no_overwrite(self):
         config = mamoru.Config(
@@ -308,18 +308,19 @@ class UtilityTests(unittest.TestCase):
             ffmpeg_output_args=["-c", "copy"],
         )
         camera = mamoru.CameraConfig("camera-01", "rtsp://127.0.0.1/live")
-        cmd = mamoru.build_ffmpeg_command(config, camera, Path("/tmp/out.mkv"))
+        cmd = mamoru.build_ffmpeg_command(config, camera, Path("/tmp/out.mov"))
         self.assertEqual(cmd[0], "ffmpeg")
         self.assertIn("-nostdin", cmd)
         self.assertEqual(cmd[cmd.index("-i") + 1], camera.url)
         self.assertEqual(cmd[cmd.index("-t") + 1], "300")
-        self.assertEqual(cmd[-4:], ["-c", "copy", "-n", "/tmp/out.mkv"])
+        self.assertEqual(cmd[-4:], ["-c", "copy", "-n", "/tmp/out.mov"])
 
 
     def test_encoders_use_constant_quality_instead_of_average_bitrate(self):
         pre, args = mamoru.build_encoder_args("hevc_videotoolbox", 55)
         self.assertEqual(pre, [])
         self.assertEqual(args[args.index("-q:v") + 1], "55")
+        self.assertEqual(args[-2:], ["-movflags", "+faststart"])
         for option in ("-b:v", "-maxrate", "-bufsize"):
             self.assertNotIn(option, args)
 
@@ -348,7 +349,7 @@ class UtilityTests(unittest.TestCase):
             video_quality=60,
         )
         camera = mamoru.CameraConfig("camera-01", "rtsp://127.0.0.1/live")
-        cmd = mamoru.build_ffmpeg_command(config, camera, Path("/tmp/out.mkv"))
+        cmd = mamoru.build_ffmpeg_command(config, camera, Path("/tmp/out.mov"))
         self.assertEqual(cmd[cmd.index("-q:v") + 1], "60")
         self.assertNotIn("-b:v", cmd)
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
@@ -360,8 +361,8 @@ class RecordingQuotaTests(unittest.TestCase):
             root = Path(tmp)
             camera_dir = root / "camera"
             camera_dir.mkdir()
-            oldest = camera_dir / "oldest.mkv"
-            newest = camera_dir / "newest.mkv"
+            oldest = camera_dir / "oldest.mov"
+            newest = camera_dir / "newest.mov"
             oldest.write_bytes(b"a" * 700_000)
             newest.write_bytes(b"b" * 700_000)
             os.utime(oldest, ns=(1_000_000_000, 1_000_000_000))
@@ -374,12 +375,12 @@ class RecordingQuotaTests(unittest.TestCase):
 
             self.assertFalse(oldest.exists())
             self.assertTrue(newest.exists())
-            self.assertTrue(any("oldest.mkv" in line for line in logs.output))
+            self.assertTrue(any("oldest.mov" in line for line in logs.output))
 
     def test_active_recording_is_preserved_until_it_can_be_pruned(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            active = root / "active.mkv"
+            active = root / "active.mov"
             active.write_bytes(b"a" * (mamoru.MIB + 1))
             quota = mamoru.RecordingQuota(root, 1)
             quota.register_active(active)
@@ -398,7 +399,7 @@ class RecordingQuotaTests(unittest.TestCase):
     def test_zero_limit_disables_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            recording = root / "recording.mkv"
+            recording = root / "recording.mov"
             recording.write_bytes(b"recording")
             quota = mamoru.RecordingQuota(root, 0)
 
@@ -471,7 +472,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
             proc.wait(timeout=5)
 
     def output_file(self):
-        matches = list((self.tmp_path / "recordings" / "cam-test").glob("cam-test_*.mkv"))
+        matches = list((self.tmp_path / "recordings" / "cam-test").glob("cam-test_*.mov"))
         return matches[0] if matches else None
 
     def test_sigterm_finalizes_current_segment_and_hides_credentials(self):
@@ -489,7 +490,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
         self.assertIn("received SIGTERM", stderr)
         self.assertIn("recording stopped", stderr)
         self.assertTrue(output.name.startswith("cam-test_"))
-        self.assertTrue(output.name.endswith(".mkv"))
+        self.assertTrue(output.name.endswith(".mov"))
 
     def test_abnormal_exit_restarts_and_redacts_ffmpeg_stderr(self):
         proc = self.start_mamoru({"FAKE_MODE": "fail_once"})
@@ -519,8 +520,8 @@ class SupervisorIntegrationTests(unittest.TestCase):
     def test_old_recordings_are_pruned_before_ffmpeg_starts(self):
         out_dir = self.tmp_path / "recordings" / "cam-test"
         out_dir.mkdir(parents=True)
-        oldest = out_dir / "cam-test_20261224_100000.mkv"
-        newest = out_dir / "cam-test_20261224_110000.mkv"
+        oldest = out_dir / "cam-test_20261224_100000.mov"
+        newest = out_dir / "cam-test_20261224_110000.mov"
         oldest.write_bytes(b"a" * 700_000)
         newest.write_bytes(b"b" * 700_000)
         os.utime(oldest, ns=(1_000_000_000, 1_000_000_000))
@@ -575,7 +576,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
         redactor = mamoru.Redactor([camera.url])
 
         def files():
-            return sorted(out_dir.glob("*.mkv"))
+            return sorted(out_dir.glob("*.mov"))
 
         with mock.patch.dict(
             os.environ,

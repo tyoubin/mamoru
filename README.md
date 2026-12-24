@@ -48,27 +48,22 @@ Show CLI help:
 ```text
 recordings/
   camera-01/
-    camera-01_20261224_080000.mkv
-    camera-01_20261224_080500.mkv
+    camera-01_20261224_080000.mov
+    camera-01_20261224_080500.mov
   camera-02/
-    camera-02_20261224_080000.mkv
-    camera-02_20261224_080500.mkv
+    camera-02_20261224_080000.mov
+    camera-02_20261224_080500.mov
 ```
 
 - Each camera has its own subdirectory.
-- File names use `<camera-name>_YYYYMMDD_HHMMSS.mkv` (local start time, containing both the camera identifier and start timestamp).
+- File names use `<camera-name>_YYYYMMDD_HHMMSS.mov` (local start time, containing both the camera identifier and start timestamp).
 - If a name already exists (for example, rapid reconnect attempts within the same second), `_1`, `_2`, etc. are appended. Existing files are never overwritten.
 - Each segment is written by its own FFmpeg process. The next segment starts only after the previous process has exited and closed its file, so multiple FFmpeg processes never write to the same file.
 - Each segment opens a fresh RTSP connection, so there can be a short gap between segments. In return, every segment is independent, playable on its own, and isolated from failures in other cameras.
 
-### Why MKV Is the Default
+### MOV Output
 
-Matroska (`.mkv`) is used by default:
-
-- Common RTSP video/audio codecs (H.264, H.265, AAC, etc.) can be stream-copied into MKV with good compatibility.
-- MKV is designed for streaming writes and does not require a global index at the end of the file. Even if the process is killed unexpectedly, already-written clusters are usually recoverable.
-- A regular MP4 does not write its `moov` index until the end, so an abruptly terminated file is often unplayable. Fragmented MP4 (`-movflags +frag_keyframe+empty_moov`) can mitigate this, but it is less universally supported by players and tools, so it is not the default.
-- On a normal segment end or graceful stop, FFmpeg receives SIGINT and finalizes the file cleanly. Completed segments are never modified by later recordings.
+Segments use the QuickTime MOV container (`.mov`) for playback on Apple devices. The configured camera sends PCM A-law audio, which this FFmpeg MP4 muxer cannot write; MOV preserves that audio while the default `auto` profile re-encodes video. The built-in profiles use `-movflags +faststart` to put the completed file's index at the start. A short recording from the configured camera was recognized by `ffprobe` as HEVC video plus PCM A-law audio. FFmpeg finalizes MOV cleanly on normal segment end and graceful SIGINT; a forced kill or encoder/muxer error before finalization can still leave an incomplete file.
 
 ## Configuration (`env` File)
 
@@ -89,7 +84,7 @@ Parsing rules:
 | `RECORDINGS_DIR` | No | `./recordings` | Root directory for recordings. |
 | `SEGMENT_SECONDS` | No | `300` | Segment length in seconds (positive integer). Default is 5 minutes. |
 | `RECONNECT_SECONDS` | No | `3` | Delay before retrying after FFmpeg exits unexpectedly. |
-| `RECORDINGS_MAX_SIZE_MB` | No | `500` | Maximum total size (MiB) of regular files under `RECORDINGS_DIR`. Oldest completed `.mkv` recordings are deleted as needed. `0` disables the limit. |
+| `RECORDINGS_MAX_SIZE_MB` | No | `500` | Maximum total size (MiB) of regular files under `RECORDINGS_DIR`. Oldest completed `.mov` recordings are deleted as needed; existing `.mp4` and `.mkv` recordings can also be pruned. `0` disables the limit. |
 | `FFMPEG_BIN` | No | `ffmpeg` | FFmpeg executable path or command name. |
 | `FFMPEG_INPUT_ARGS` | No | `-rtsp_transport tcp -timeout 10000000` | Extra FFmpeg arguments placed before `-i`. `-timeout` is in microseconds. |
 | `VIDEO_ENCODER` | No | `auto` | `auto` prefers hardware HEVC (VideoToolbox on macOS; NVENC/QSV/AMF/VAAPI on Windows/Linux) and falls back to `libx265`/`libx264` (or `libx264` if needed). `copy` stream-copies video without re-encoding. Any FFmpeg encoder name may also be given. |
@@ -104,7 +99,7 @@ Notes:
 - On older FFmpeg builds that use `-stimeout` instead of `-timeout`, adjust `FFMPEG_INPUT_ARGS`.
 - The built-in encoder profiles use constant-quality rate control rather than an average bitrate target. A static scene therefore spends very few bits, while moving people get the bits they need to stay sharp. Resolution and frame rate are preserved, and audio is stream-copied. The profiles also keep the `setts` bitstream filters on video and audio: some RTSP streams intermittently deliver packets with an unset PTS, and the filters replace a missing PTS with the packet's DTS before muxing, preventing noisy and potentially unsupported `Timestamps are unset in a packet` warnings from FFmpeg.
 - If `FFMPEG_OUTPUT_ARGS` is set, it replaces the encoder profiles completely (including the `setts` filters). Keep those two `-bsf` options (and FFmpeg 4.4+) when overriding; the single quotes around each `setts=...` argument preserve the comma escapes through argument splitting.
-- The output extension is fixed to `.mkv`; if you change `FFMPEG_OUTPUT_ARGS`, keep the container compatible with Matroska (or know exactly what you are doing).
+- The output extension is fixed to `.mov`; if you change `FFMPEG_OUTPUT_ARGS`, keep the codecs compatible with QuickTime MOV. Add `-movflags +faststart` to the override to put the completed file's index at the start.
 - `VIDEO_ENCODER` accepts `auto`, `copy`, or an FFmpeg encoder name (letters, digits, underscores). A failed hardware encoder triggers automatic fallback to the next candidate for that camera. `VIDEO_QUALITY` is ignored when `VIDEO_ENCODER=copy`, and both settings have no effect when `FFMPEG_OUTPUT_ARGS` is set.
 
 ### Special Characters and Passwords in RTSP URLs
@@ -143,7 +138,7 @@ Each camera is supervised by its own thread:
 ### Recordings Size Limit
 
 - A dedicated monitor checks the total size of regular files under `RECORDINGS_DIR` every second.
-- When the configured limit is exceeded, `mamoru` deletes completed `.mkv` recordings from oldest to newest until the directory is within the limit.
+- When the configured limit is exceeded, `mamoru` deletes completed `.mov` recordings (and any existing `.mp4` or `.mkv` recordings) from oldest to newest until the directory is within the limit.
 - A recording currently being written is never deleted. If active recordings alone exceed the limit, they are finalized and recording pauses until cleanup brings the directory back under the limit.
 - Other files count toward the limit but are not deleted; if they keep the directory over limit, remove them or increase the limit.
 - Set `RECORDINGS_MAX_SIZE_MB=0` to disable size management.
@@ -151,7 +146,7 @@ Each camera is supervised by its own thread:
 ### Graceful Shutdown
 
 - On SIGINT or SIGTERM, a shared stop flag is set.
-- Each camera worker sends SIGINT to its own FFmpeg process so FFmpeg finishes the current MKV and closes the file. It waits up to 15 seconds.
+- Each camera worker sends SIGINT to its own FFmpeg process so FFmpeg finishes the current MOV and closes the file. It waits up to 15 seconds.
 - Only if FFmpeg is still running does it escalate to SIGTERM (5 more seconds) and finally SIGKILL.
 - The short in-progress segment is finalized and remains playable after shutdown.
 
@@ -172,7 +167,7 @@ mamoru.py
   └─ One thread per camera
        └─ Current FFmpeg child process (one process per segment)
             ├─ stderr reader thread (redacts and logs output)
-            └─ output: recordings/<camera>/<camera>_<timestamp>.mkv
+            └─ output: recordings/<camera>/<camera>_<timestamp>.mov
 ```
 
 The design is intentionally small:
@@ -180,7 +175,7 @@ The design is intentionally small:
 - No third-party Python dependencies.
 - Instead of keeping one long-lived FFmpeg process with the `segment` muxer, Python starts one time-limited FFmpeg process per segment. When the process exits, the file is closed; reconnect and restart logic both reduce to "start FFmpeg again".
 - No uploading, copy queues, upload retries, integrity verifier, database, web UI, remote API, or daemon service. A separate program is expected to sync the output directory.
-- The recordings size limit only deletes completed `.mkv` files; other content in `RECORDINGS_DIR` is retained.
+- The recordings size limit only deletes completed `.mov` and legacy `.mp4`/`.mkv` recordings; other content in `RECORDINGS_DIR` is retained.
 
 ## Tests
 
@@ -219,7 +214,7 @@ cp env.sample env
 # Edit CAMERA lines in env
 ./mamoru.py
 # In another terminal, verify a recording is playable:
-ffprobe recordings/camera-01/*.mkv
+ffprobe recordings/camera-01/*.mov
 ```
 
 ## Limitations
