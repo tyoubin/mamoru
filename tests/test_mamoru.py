@@ -320,6 +320,9 @@ class UtilityTests(unittest.TestCase):
         pre, args = mamoru.build_encoder_args("hevc_videotoolbox", 55)
         self.assertEqual(pre, [])
         self.assertEqual(args[args.index("-q:v") + 1], "55")
+        self.assertEqual(args[args.index("-tag:v") + 1], "hvc1")
+        self.assertEqual(args[args.index("-c:a") + 1], "aac")
+        self.assertEqual(args[args.index("-b:a") + 1], "48k")
         self.assertEqual(args[-2:], ["-movflags", "+faststart"])
         for option in ("-b:v", "-maxrate", "-bufsize"):
             self.assertNotIn(option, args)
@@ -329,8 +332,16 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(args[args.index("-crf") + 1], "27")
         self.assertNotIn("-b:v", args)
         self.assertNotIn("-maxrate", args)
+        self.assertEqual(args[args.index("-tag:v") + 1], "hvc1")
         self.assertEqual(args[args.index("-bsf:v") + 1], mamoru.TIMESTAMP_FIX_BSF)
         self.assertEqual(args[args.index("-bsf:a") + 1], mamoru.TIMESTAMP_FIX_BSF)
+
+        _, h264_args = mamoru.build_encoder_args("libx264", 55)
+        self.assertNotIn("-tag:v", h264_args)
+        self.assertEqual(h264_args[h264_args.index("-c:a") + 1], "aac")
+
+        copy_args = mamoru._split_args("FFMPEG_OUTPUT_ARGS", mamoru.DEFAULT_FFMPEG_OUTPUT_ARGS)
+        self.assertEqual(copy_args[copy_args.index("-c:a") + 1], "aac")
 
         self.assertEqual(mamoru._quality_to_crf(100), 0)
         self.assertEqual(mamoru._quality_to_crf(1), 51)
@@ -352,7 +363,8 @@ class UtilityTests(unittest.TestCase):
         cmd = mamoru.build_ffmpeg_command(config, camera, Path("/tmp/out.mov"))
         self.assertEqual(cmd[cmd.index("-q:v") + 1], "60")
         self.assertNotIn("-b:v", cmd)
-        self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
+        self.assertEqual(cmd[cmd.index("-tag:v") + 1], "hvc1")
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
 
 
 class RecordingQuotaTests(unittest.TestCase):

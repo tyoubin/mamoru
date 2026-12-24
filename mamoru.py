@@ -36,7 +36,8 @@ DEFAULT_FFMPEG_INPUT_ARGS = "-rtsp_transport tcp -timeout 10000000"
 # intact through shlex.split().
 TIMESTAMP_FIX_BSF = r"setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)"
 DEFAULT_FFMPEG_OUTPUT_ARGS = (
-    "-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero "
+    "-c copy -c:a aac -b:a 48k -map 0:v? -map 0:a? "
+    "-avoid_negative_ts make_zero "
     f"-bsf:v '{TIMESTAMP_FIX_BSF}' -bsf:a '{TIMESTAMP_FIX_BSF}' "
     "-movflags +faststart"
 )
@@ -462,7 +463,7 @@ def build_encoder_args(encoder: str, quality: int) -> tuple[list[str], list[str]
     Encoding uses constant-quality rate control instead of an average bitrate
     target: static scenes spend far fewer bits on sensor noise, while moving
     people get the bits they need to stay sharp. Resolution and frame rate
-    are kept untouched and audio is stream-copied.
+    are kept untouched and audio is encoded as AAC for QuickTime compatibility.
     """
     if encoder == "copy":
         return [], _split_args("FFMPEG_OUTPUT_ARGS", DEFAULT_FFMPEG_OUTPUT_ARGS)
@@ -506,11 +507,15 @@ def build_encoder_args(encoder: str, quality: int) -> tuple[list[str], list[str]
         ]
     else:
         encoder_args = ["-c:v", encoder, "-q:v", str(crf), *gop]
+    is_hevc_encoder = encoder.startswith("hevc_") or encoder == "libx265"
+    tag_args = ["-tag:v", "hvc1"] if is_hevc_encoder else []
     output_args = [
         "-map", "0:v?",
         "-map", "0:a?",
         *encoder_args,
-        "-c:a", "copy",
+        *tag_args,
+        "-c:a", "aac",
+        "-b:a", "48k",
         "-avoid_negative_ts", "make_zero",
         "-bsf:v", TIMESTAMP_FIX_BSF,
         "-bsf:a", TIMESTAMP_FIX_BSF,
