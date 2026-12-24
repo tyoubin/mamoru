@@ -1,49 +1,49 @@
-# mamoru — 轻量级按需 RTSP 录像器
+# mamoru — Lightweight RTSP Recorder
 
-`mamoru` 是一个单进程、按需启动的 RTSP 分段录像程序。它直接调用系统的 FFmpeg，以 stream copy 方式把摄像头画面写入本地目录，不重新编码、不做上传、不需要数据库或后台服务。使用 `Ctrl-C` 或因任何原因停止时，会先让 FFmpeg 正常结束当前分段，再退出进程。
+`mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to copy camera streams directly into a local directory without re-encoding, and it performs no uploading. It needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
 
-## 依赖
+## Requirements
 
-- Python 3.8+（仅使用标准库）
-- FFmpeg（已包含 RTSP demuxer；程序默认使用 PATH 中的 `ffmpeg`）
+- Python 3.8+ (standard library only)
+- FFmpeg (with the RTSP demuxer; uses `ffmpeg` from `PATH` by default)
 
-## 快速开始
+## Quick Start
 
 ```bash
 cp env.sample env
-# 编辑 env，至少填写一到多行 CAMERA=名称=rtsp://...
+# Edit env: add one or more CAMERA=name=rtsp://... lines
 ./mamoru.py
 ```
 
-无参数启动时：
+With no arguments, `mamoru`:
 
-1. 优先读取当前目录的 `env` 文件，不存在时再读取当前目录的 `.env`。
-2. 默认在当前目录下创建 `recordings/<摄像头名称>/` 并写入录像（可通过 `RECORDINGS_DIR` 修改）。
-3. 按 `SEGMENT_SECONDS` 定时结束当前分段并开始下一段。
+1. Reads `./env` from the current directory, falling back to `./.env`.
+2. Writes recordings to `./recordings/<camera-name>/` (configurable via `RECORDINGS_DIR`).
+3. Ends each segment after `SEGMENT_SECONDS` and immediately starts the next one.
 
-也可以显式指定配置文件：
+You can also point to a specific config file:
 
 ```bash
 ./mamoru.py --config /path/to/env
-# 或
+# or
 python3 mamoru.py -c /path/to/env
 ```
 
-停止录像：按 `Ctrl-C`（SIGINT），或向进程发送 SIGTERM：
+To stop recording, press `Ctrl-C` (SIGINT) or send SIGTERM:
 
 ```bash
 kill -TERM <mamoru_pid>
 ```
 
-程序收到信号后通知当前 FFmpeg 正常收尾并关闭当前文件，然后退出；不会直接杀死 FFmpeg。
+On SIGINT/SIGTERM, `mamoru` asks the current FFmpeg process to finish and close its output file before the program exits. FFmpeg is not killed abruptly during normal shutdown.
 
-查看帮助：
+Show CLI help:
 
 ```bash
 ./mamoru.py --help
 ```
 
-## 录像目录与文件
+## Recordings and File Names
 
 ```text
 recordings/
@@ -52,139 +52,170 @@ recordings/
     camera-01_20261224_080500.mkv
   camera-02/
     camera-02_20261224_080000.mkv
+    camera-02_20261224_080500.mkv
 ```
 
-- 每个摄像头有独立子目录。
-- 文件名为 `<摄像头名称>_YYYYMMDD_HHMMSS.mkv`（本地时间，包含摄像头标识和分段开始时间）。
-- 如果同一秒内出现同名文件（例如断线后快速重试），会追加 `_1`、`_2` 等后缀，绝不覆盖已有文件。
-- 每段由独立的 FFmpeg 进程写入：上一段进程退出并关闭文件后，才启动下一段，因此不存在多个 FFmpeg 同时写同一个文件的情况。
-- 分段之间会重新建立 RTSP 连接，可能有短暂的衔接间隙；换来的是每段独立可播放、单个摄像头故障隔离和简单的重连逻辑。
+- Each camera has its own subdirectory.
+- File names use `<camera-name>_YYYYMMDD_HHMMSS.mkv` (local start time, containing both the camera identifier and start timestamp).
+- If a name already exists (for example, rapid reconnect attempts within the same second), `_1`, `_2`, etc. are appended. Existing files are never overwritten.
+- Each segment is written by its own FFmpeg process. The next segment starts only after the previous process has exited and closed its file, so multiple FFmpeg processes never write to the same file.
+- Each segment opens a fresh RTSP connection, so there can be a short gap between segments. In return, every segment is independent, playable on its own, and isolated from failures in other cameras.
 
-### 为什么默认使用 MKV
+### Why MKV Is the Default
 
-默认容器选择 Matroska（`.mkv`）：
+Matroska (`.mkv`) is used by default:
 
-- RTSP 常见 H.264/H.265/AAC 都能直接 stream copy 进 MKV，兼容性好。
-- MKV 是面向流式写入的容器，不依赖文件末尾的全局索引；即使进程被强制终止，已写入的簇通常仍可播放，恢复工具也容易处理。
-- 普通 MP4 在录像结束前不会写入 `moov` 索引，异常中断时文件很可能无法播放；fragmented MP4（`-movflags +frag_keyframe+empty_moov`）虽然可缓解，但兼容性和工具链不如 MKV 通用，因此不作为默认格式。
-- 正常停止或分段结束时，FFmpeg 会收到 SIGINT 完成收尾，分段文件独立且可正常播放。异常中断时已完成的分段也不会被后续录像改动。
+- Common RTSP video/audio codecs (H.264, H.265, AAC, etc.) can be stream-copied into MKV with good compatibility.
+- MKV is designed for streaming writes and does not require a global index at the end of the file. Even if the process is killed unexpectedly, already-written clusters are usually recoverable.
+- A regular MP4 does not write its `moov` index until the end, so an abruptly terminated file is often unplayable. Fragmented MP4 (`-movflags +frag_keyframe+empty_moov`) can mitigate this, but it is less universally supported by players and tools, so it is not the default.
+- On a normal segment end or graceful stop, FFmpeg receives SIGINT and finalizes the file cleanly. Completed segments are never modified by later recordings.
 
-## 配置文件（env）
+## Configuration (`env` File)
 
-配置格式为每行一个 `KEY=VALUE`，支持 `#` 注释、空行、行首 `export ` 和整体用单/双引号包裹的值。相对路径以启动命令所在目录为基准。
+The configuration is a simple `KEY=VALUE` file. Each line contains one setting.
 
-| 配置项 | 必填 | 默认值 | 说明 |
+Parsing rules:
+
+- Blank lines and lines whose first non-space character is `#` are ignored.
+- An optional `export ` prefix is accepted.
+- Unquoted values are taken literally: no shell expansion, globbing, or variable expansion is performed. Characters such as `*`, `@`, `#`, `$`, and `=` are preserved. Leading/trailing whitespace around unquoted values is trimmed.
+- Values can be wrapped in single or double quotes. Single-quoted values are completely literal. Double-quoted values support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. Whitespace and a `# comment` may follow the closing quote.
+- `CAMERA` may appear multiple times, once per camera.
+- Relative paths are resolved against the directory where `mamoru` is started.
+
+| Setting | Required | Default | Description |
 | --- | --- | --- | --- |
-| `CAMERA` | 是 | — | 可重复多行，格式 `CAMERA=摄像头名称=RTSP URL`。名称仅允许字母、数字、`.`、`_`、`-`，最长 64 字符。 |
-| `RECORDINGS_DIR` | 否 | `./recordings` | 录像输出根目录。 |
-| `SEGMENT_SECONDS` | 否 | `300` | 每段时长（秒），正整数，默认 5 分钟。 |
-| `RECONNECT_SECONDS` | 否 | `3` | FFmpeg 异常退出或断线后的重连间隔（秒）。 |
-| `DISK_MIN_FREE_MB` | 否 | `500` | 剩余磁盘空间低于该值（MiB）时发出警告并暂停写入，空间恢复后自动继续。 |
-| `FFMPEG_BIN` | 否 | `ffmpeg` | FFmpeg 可执行文件路径或命令名。 |
-| `FFMPEG_INPUT_ARGS` | 否 | `-rtsp_transport tcp -timeout 10000000` | 放在 `-i` 之前的 FFmpeg 参数。`-timeout` 单位为微秒。 |
-| `FFMPEG_OUTPUT_ARGS` | 否 | `-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero` | 放在输入之后、输出文件之前的 FFmpeg 参数。默认 stream copy。 |
+| `CAMERA` | Yes | — | Repeatable. Format: `CAMERA=<name>=<rtsp-url>`. Names allow letters, digits, `.`, `_`, `-`, max 64 characters. |
+| `RECORDINGS_DIR` | No | `./recordings` | Root directory for recordings. |
+| `SEGMENT_SECONDS` | No | `300` | Segment length in seconds (positive integer). Default is 5 minutes. |
+| `RECONNECT_SECONDS` | No | `3` | Delay before retrying after FFmpeg exits unexpectedly. |
+| `DISK_MIN_FREE_MB` | No | `500` | Pause recording when free disk space falls below this value (MiB); resume automatically after space recovers. |
+| `FFMPEG_BIN` | No | `ffmpeg` | FFmpeg executable path or command name. |
+| `FFMPEG_INPUT_ARGS` | No | `-rtsp_transport tcp -timeout 10000000` | Extra FFmpeg arguments placed before `-i`. `-timeout` is in microseconds. |
+| `FFMPEG_OUTPUT_ARGS` | No | `-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero` | Extra FFmpeg arguments placed after the input and before the output file. Stream copy by default. |
 
-完整示例见 [`env.sample`](env.sample)。
+See [`env.sample`](env.sample) for a complete template.
 
-说明：
+Notes:
 
-- `CAMERA` 行只能来自 env 配置文件；其他标量配置项如果同时存在同名进程环境变量，进程环境变量优先。
-- URL 中可以包含 `?`、`&`、`%40` 等字符，程序只按第一个 `=` 分隔名称和 URL。如果值包含空格等特殊字符，可用双引号包住整个值。
-- 在支持 `-stimeout` 而不是 `-timeout` 的旧版 FFmpeg 上，可自行调整 `FFMPEG_INPUT_ARGS`。
-- 修改 `FFMPEG_OUTPUT_ARGS` 可改变码流处理方式，但程序输出扩展名固定为 `.mkv`，请保持容器为 Matroska（或至少明确知道自己在做什么）。
+- `CAMERA` lines come only from the env file. Other scalar settings can be overridden by same-named process environment variables.
+- On older FFmpeg builds that use `-stimeout` instead of `-timeout`, adjust `FFMPEG_INPUT_ARGS`.
+- The output extension is fixed to `.mkv`; if you change `FFMPEG_OUTPUT_ARGS`, keep the container compatible with Matroska (or know exactly what you are doing).
 
-## 运行行为
+### Special Characters and Passwords in RTSP URLs
 
-### 分段与重连
+Passwords containing `*`, `@`, `:`, `!`, `$`, spaces, and similar characters are supported.
 
-每个摄像头由一个独立线程监督：
+```dotenv
+# Raw '@' and '*' in the password work as-is:
+CAMERA=camera-01=rtsp://user:p@ss*word@192.168.1.10:554/stream1
 
-1. 生成新的分段文件名，启动一个 FFmpeg 进程：`-i <RTSP URL> -t <SEGMENT_SECONDS> ... <输出文件>`。
-2. 如果 FFmpeg 正常结束（`-t` 到时或流正常结束），立即开始下一段。
-3. 如果 FFmpeg 异常退出（断线、网络超时、摄像头重启等），记录错误并在 `RECONNECT_SECONDS` 后自动重试。
-4. 单个摄像头的失败、卡顿或重试只影响它自己的线程，其他摄像头继续录像。
-5. FFmpeg 启动失败产生的 0 字节空文件会被清理；非空分段会保留。
+# Enclose the value in quotes if it has spaces, quotes, or needs explicit boundaries:
+CAMERA="camera-02=rtsp://user:p@ss *word@192.168.1.11:554/stream1"
+```
 
-### 磁盘空间保护
+How credentials are handled:
 
-- 独立监控线程每秒检查一次录像目录所在文件系统的剩余空间。
-- 低于 `DISK_MIN_FREE_MB` 时：打印一次警告，等待当前分段优雅收尾并停止写入，不再启动新分段；空间恢复后打印恢复日志并自动继续录像。
-- 启动时如果空间已经不足，也不会启动 FFmpeg。
-- 阈值应留出至少一个检查周期内 FFmpeg 可能写入的空间余量。
+- `mamoru` splits the authority at the **last** `@` before the first `/`, `?`, or `#`, so a raw `@` inside a password is not mistaken for the host separator.
+- The username is the part before the first `:`; the password is everything after it (so additional `:` characters are part of the password).
+- Reserved characters in the username/password are percent-encoded before the URL is passed to FFmpeg. For example, `p@ss*word` becomes `p%40ss%2Aword` on FFmpeg's command line. FFmpeg decodes these percent escapes before sending RTSP authentication credentials.
+- Existing valid `%HH` escapes are preserved, so already percent-encoded credentials are not double-encoded. Raw `%` that is not a valid escape becomes `%25`. To encode an actual `%HH` string literally, encode the `%` as `%25`.
+- Because `/`, `?`, and `#` delimit URL components, they cannot be written raw inside a password. Percent-encode them as `%2F`, `%3F`, and `%23` (for example, password `pa/ss#1` becomes `pa%2Fss%231`).
+- Query strings on the RTSP URL are preserved unchanged.
 
-### 优雅停止
+## Runtime Behavior
 
-- 收到 SIGINT 或 SIGTERM 后，设置全局停止标志。
-- 每个摄像头线程向自己的 FFmpeg 发送 SIGINT，让 FFmpeg 写完当前 MKV 并关闭文件；等待最多 15 秒。
-- 若 FFmpeg 仍未退出，才依次升级为 SIGTERM（最多再等 5 秒）和 SIGKILL 兜底。
-- 停止后当前正在录制的短分段也是完整、可播放的文件。
+### Segmentation and Reconnection
 
-### 凭据保护
+Each camera is supervised by its own thread:
 
-- 程序自身日志只打印摄像头名称、文件名和错误信息，从不打印 RTSP URL。
-- FFmpeg 的 stderr 会经过过滤：配置中的完整 URL 以及所有 `rtsp://`/`rtsps://` 地址都会在写入日志前替换为 `<rtsp-url>`，避免错误信息泄露用户名、密码或查询参数。
-- 配置错误信息也不会回显包含凭据的原始值。
-- 注意：RTSP URL（包括凭据）仍会作为 FFmpeg 的命令行参数传递，同机有权限查看进程列表的用户可以看到；这是 FFmpeg 调用方式决定的。
+1. Generate a new segment file name and start one FFmpeg process: `-i <RTSP URL> -t <SEGMENT_SECONDS> ... <output file>`.
+2. If FFmpeg exits normally (`-t` reached or the stream ended normally), immediately start the next segment.
+3. If FFmpeg exits unexpectedly (disconnect, network timeout, camera reboot, etc.), log the error and retry after `RECONNECT_SECONDS`.
+4. A failure or stall of one camera affects only its own thread; other cameras keep recording.
+5. Empty 0-byte files left by failed launches are removed; non-empty partial segments are kept.
 
-## 最小架构
+### Disk Space Protection
+
+- A dedicated monitor checks free space on the recording directory's filesystem every second.
+- When free space falls below `DISK_MIN_FREE_MB`, `mamoru` logs a warning once, gracefully stops the current segment, and refuses to start new segments. When space recovers, it logs a message and automatically resumes.
+- If space is already low at startup, FFmpeg is never started.
+- Choose a threshold that leaves enough headroom for FFmpeg's output during one check interval.
+
+### Graceful Shutdown
+
+- On SIGINT or SIGTERM, a shared stop flag is set.
+- Each camera worker sends SIGINT to its own FFmpeg process so FFmpeg finishes the current MKV and closes the file. It waits up to 15 seconds.
+- Only if FFmpeg is still running does it escalate to SIGTERM (5 more seconds) and finally SIGKILL.
+- The short in-progress segment is finalized and remains playable after shutdown.
+
+### Credential Protection
+
+- `mamoru`'s own logs include camera names, file names, and errors, but never RTSP URLs.
+- FFmpeg's stderr is filtered before being logged: the configured normalized URL and any `rtsp://`/`rtsps://` URL are replaced with `<rtsp-url>`, preventing usernames, passwords, or query parameters from leaking through FFmpeg error messages.
+- Configuration errors never echo the original value containing credentials.
+- Note: the normalized RTSP URL (including credentials) is still passed to FFmpeg as a command-line argument, so users with permission to inspect process lists on the same machine may see it. This is inherent to invoking FFmpeg this way.
+
+## Minimal Architecture
 
 ```text
 mamoru.py
-  ├─ 配置解析        env 文件 → Config（摄像头、时长、FFmpeg 参数等）
-  ├─ 主线程         信号处理、启动/等待各线程、汇总退出
-  ├─ 磁盘监控线程   每秒检查剩余空间，维护 low-disk 事件
-  └─ 每个摄像头一个线程
-       └─ 当前 FFmpeg 子进程（一段一个进程）
-            ├─ stderr 读取线程（脱敏后写入日志）
-            └─ 输出 recordings/<camera>/<camera>_<time>.mkv
+  ├─ Config loader       env file → Config (cameras, durations, FFmpeg args)
+  ├─ Main thread         signal handling, starts/joins threads, exit status
+  ├─ Disk guard thread   checks free space every second, maintains low-disk flag
+  └─ One thread per camera
+       └─ Current FFmpeg child process (one process per segment)
+            ├─ stderr reader thread (redacts and logs output)
+            └─ output: recordings/<camera>/<camera>_<timestamp>.mkv
 ```
 
-设计刻意保持简单：
+The design is intentionally small:
 
-- 不引入第三方 Python 依赖。
-- 不使用 FFmpeg 的 `segment` muxer 做长时间单进程分段，而是让 Python 每次启动一个限时 FFmpeg 进程；进程退出即文件关闭，重连和重启逻辑统一为“进程退出后重新启动”。
-- 不实现上传、复制队列、重试上传、完整性校验、数据库、Web UI、远程 API 或常驻守护服务。同步目录由外部程序负责。
-- 不自动删除旧录像。
+- No third-party Python dependencies.
+- Instead of keeping one long-lived FFmpeg process with the `segment` muxer, Python starts one time-limited FFmpeg process per segment. When the process exits, the file is closed; reconnect and restart logic both reduce to "start FFmpeg again".
+- No uploading, copy queues, upload retries, integrity verifier, database, web UI, remote API, or daemon service. A separate program is expected to sync the output directory.
+- Old recordings are not deleted automatically.
 
-## 测试
+## Tests
 
-运行自带的单元/集成测试（使用测试用假 FFmpeg，不需要真实摄像头）：
+Run the bundled unit/integration tests (they use a fake FFmpeg binary and do not require a real camera):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-覆盖内容：
+Coverage includes:
 
-- env 配置解析、默认值、环境变量覆盖、错误路径不回显凭据；
-- 日志脱敏（完整 URL 与任意含凭据 RTSP URL）；
-- 文件名包含摄像头标识与时间、避免覆盖；
-- 磁盘空间不足告警、恢复、磁盘检查异常；
-- 假 FFmpeg 模拟异常退出后的自动重启、stderr 脱敏；
-- SIGTERM 下当前分段收尾完成、进程优雅退出；
-- 录像过程中磁盘不足时结束当前分段、暂停，恢复后继续，且前后分段均完整关闭。
+- env parsing, defaults, environment-variable overrides, quoting, literal handling of shell metacharacters, and no credential leaks in error messages;
+- percent-encoding of special characters in credentials (`@`, `*`, `:`, spaces, `!`, `$`) while preserving existing `%HH` escapes;
+- log redaction for configured and arbitrary RTSP URLs with credentials;
+- file names containing the camera identifier and timestamp, with collision avoidance;
+- low-disk warnings, recovery, and disk check errors;
+- automatic restart after an unexpected FFmpeg exit, plus stderr redaction;
+- SIGTERM graceful shutdown with the current segment finalized and the process exiting cleanly;
+- low disk space during an active segment: the current segment is finalized, recording pauses, and resumes after space recovers.
 
-另外已用真实组件做过本地端到端验证（Python 3.14.11、FFmpeg 9.1、MediaMTX v1.23.0 作为本地 RTSP 服务器、FFmpeg 发布 H.264+AAC 测试流）：
+The implementation was also verified end-to-end with real components (Python 3.14.11, FFmpeg 9.1, MediaMTX v1.23.0 as a local RTSP server publishing a test H.264+AAC stream):
 
-- 多摄像头正常录像：`SEGMENT_SECONDS=4` 时按时间连续生成独立分段，`ffprobe` 均识别到 H.264/AAC 且可读取时长（约 4.0 秒/段）。
-- 定时分段：上一段结束后启动下一段，文件时间戳递增。
-- 摄像头断线与恢复：停止发布端后 FFmpeg 退出、程序自动重试；恢复发布后重新产生可播放分段，断线前的部分分段也可播放。
-- 优雅停止：SIGINT 和 SIGTERM 下均在约 1 秒内退出（退出码 0），正在录制的分段被正确封口，`ffprobe` 可正常读取。
-- 凭据：带用户名密码的 URL 在连接失败时，日志中只出现 `<rtsp-url>`，未出现密码。
+- Multiple cameras recording with `SEGMENT_SECONDS=4` produced continuous independent segments; `ffprobe` recognized H.264/AAC and reported valid durations.
+- Timed segmentation: each finished segment closed before the next segment started, with increasing start timestamps.
+- Camera disconnect and recovery: stopping the publisher made FFmpeg exit and `mamoru` retried automatically; after restarting the publisher, new playable segments appeared, and the partial segment before the disconnect remained playable.
+- Graceful stop: SIGINT and SIGTERM both exited cleanly (code 0) in about one second, with the in-progress segment finalized and readable by `ffprobe`.
+- Credentials: connection failures with a username/password URL logged only `<rtsp-url>` and never the password. Raw `@`/`*` credentials and percent-encoded credentials both authenticated successfully against MediaMTX.
 
-手动连接真实摄像头时，只需：
+To test with a real camera:
 
 ```bash
 cp env.sample env
-# 修改 env 中的 CAMERA 行
+# Edit CAMERA lines in env
 ./mamoru.py
-# 另一个终端验证录像可播放
+# In another terminal, verify a recording is playable:
 ffprobe recordings/camera-01/*.mkv
 ```
 
-## 限制
+## Limitations
 
-- 每个摄像头在需要时持续运行一个 FFmpeg 进程；不是常驻后台服务，退出终端/进程即停止录像。
-- 分段边界基于 FFmpeg 的 `-t`，每段都会重新建立 RTSP 会话，段间可能有短间隙。
-- 不包含磁盘清理策略，达到 `DISK_MIN_FREE_MB` 时只会暂停写入并等待外部清理空间。
-- 不做主从/多实例协调，请勿让多个 `mamoru` 实例写入同一摄像头目录。
+- Each camera keeps one FFmpeg process running while recording. This is not a persistent background service; stopping the process/terminal stops recording.
+- Segment boundaries use FFmpeg's `-t`, and each segment reconnects to RTSP, so there can be a short gap between segments.
+- There is no disk cleanup policy. Reaching `DISK_MIN_FREE_MB` pauses recording until space is freed externally.
+- There is no multi-instance coordination. Do not run multiple `mamoru` instances writing to the same camera directory.

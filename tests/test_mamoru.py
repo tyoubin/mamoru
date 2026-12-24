@@ -117,6 +117,53 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
         self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
         self.assertEqual(cfg.ffmpeg_output_args, ["-c", "copy", "-map", "0:v?", "-map", "0:a?"])
 
+    def test_credentials_with_special_characters_and_env_quoting(self):
+        path = self.write_env(
+            r'''
+            # Raw '@' and '*' in passwords work without quoting
+            CAMERA=cam-raw=rtsp://user:pa@ss*word@192.168.1.20:554/live/main
+            # Quoted values may contain spaces, quotes and other shell metacharacters
+            CAMERA="cam-quoted=rtsp://user:p@ss *wo!rd@192.168.1.21:554/live?a=b"
+            # Existing percent escapes must not be encoded twice
+            CAMERA='cam-encoded=rtsp://user:p%40ss%2Aword@192.168.1.22:554/live'
+            CAMERA=cam-colon=rtsp://user:pa:ss*word@192.168.1.23:554/live
+            CAMERA=cam-percent=rtsp://user:p%zz%20word@192.168.1.24:554/live
+            RECORDINGS_DIR="./my recordings"
+            FFMPEG_INPUT_ARGS='-rtsp_transport tcp -timeout 10000000' # trailing comment
+            '''
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(path)
+
+        self.assertEqual(
+            [(c.name, c.url) for c in cfg.cameras],
+            [
+                ("cam-raw", "rtsp://user:pa%40ss%2Aword@192.168.1.20:554/live/main"),
+                ("cam-quoted", "rtsp://user:p%40ss%20%2Awo%21rd@192.168.1.21:554/live?a=b"),
+                ("cam-encoded", "rtsp://user:p%40ss%2Aword@192.168.1.22:554/live"),
+                ("cam-colon", "rtsp://user:pa%3Ass%2Aword@192.168.1.23:554/live"),
+                ("cam-percent", "rtsp://user:p%25zz%20word@192.168.1.24:554/live"),
+            ],
+        )
+        self.assertEqual(cfg.recordings_dir, (self.tmp_path / "my recordings").resolve())
+        self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
+
+    def test_unquoted_env_values_are_literal_not_shell_expanded(self):
+        path = self.write_env(
+            "CAMERA=cam-1=rtsp://user:p*ss@$HOME@127.0.0.1:554/live\n"
+            "FFMPEG_INPUT_ARGS=-rtsp_transport tcp\n"
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(path)
+        self.assertEqual(
+            cfg.cameras[0].url,
+            "rtsp://user:p%2Ass%40%24HOME@127.0.0.1:554/live",
+        )
+
     def test_defaults_and_environment_override(self):
         path = self.write_env("CAMERA=cam-1=rtsp://127.0.0.1:554/live")
         with mock.patch.dict(os.environ, {"SEGMENT_SECONDS": "42"}, clear=False):
@@ -168,6 +215,12 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
             mamoru.load_config(bad_url_path)
         self.assertNotIn(bad_url, str(ctx.exception))
         self.assertNotIn("TopSecret", str(ctx.exception))
+
+        # A raw '#' starts the URL fragment; users must percent-encode it as %23.
+        raw_hash_path = self.write_env("CAMERA=cam-1=rtsp://alice:Top#Secret@127.0.0.1/live")
+        with self.assertRaises(mamoru.ConfigError) as ctx:
+            mamoru.load_config(raw_hash_path)
+        self.assertNotIn("Secret", str(ctx.exception))
 
     def test_invalid_settings_and_unknown_key(self):
         valid_camera = "CAMERA=cam-1=rtsp://127.0.0.1/live\n"
@@ -257,7 +310,7 @@ class DiskGuardTests(unittest.TestCase):
             with self.assertLogs(logger, level="INFO") as logs:
                 self.assertFalse(guard.check())
             self.assertFalse(guard.is_low())
-            self.assertTrue(any("恢复" in line for line in logs.output))
+            self.assertTrue(any("recovered" in line for line in logs.output))
 
     def test_disk_usage_error_pauses_recording(self):
         logger = mamoru.logging.getLogger("test.disk-error")
@@ -348,8 +401,8 @@ class SupervisorIntegrationTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), b"partial|finalized")
         self.assertNotIn(self.secret, stderr)
         self.assertNotIn(self.secret, stdout)
-        self.assertIn("收到 SIGTERM", stderr)
-        self.assertIn("已停止录像", stderr)
+        self.assertIn("received SIGTERM", stderr)
+        self.assertIn("recording stopped", stderr)
         self.assertTrue(output.name.startswith("cam-test_"))
         self.assertTrue(output.name.endswith(".mkv"))
 
@@ -369,7 +422,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
         self.assertEqual(self.output_file().read_bytes(), b"partial|finalized")
         self.assertNotIn(self.secret, stderr)
         self.assertIn("<rtsp-url>", stderr)
-        self.assertIn("异常退出", stderr)
+        self.assertIn("exited unexpectedly", stderr)
         self.assertEqual(int(self.state.read_text()), 2)
 
         calls = [json.loads(line) for line in self.fake_log.read_text().splitlines()]
@@ -385,7 +438,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
         proc.send_signal(signal.SIGTERM)
         _stdout, stderr = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, msg=stderr)
-        self.assertIn("磁盘剩余空间不足", stderr)
+        self.assertIn("low disk space", stderr)
         self.assertFalse(self.fake_log.exists())
 
     def test_low_disk_during_recording_finalizes_pauses_and_resumes(self):
