@@ -1,0 +1,14 @@
+# Local configuration
+env
+.env
+
+# Recordings
+recordings/
+*.mkv
+*.mp4
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

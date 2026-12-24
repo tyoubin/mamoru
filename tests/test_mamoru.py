@@ -1,0 +1,460 @@
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+import mamoru  # noqa: E402
+
+FAKE_FFMPEG = textwrap.dedent(
+    """\
+    #!/usr/bin/env python3
+    import json
+    import os
+    import signal
+    import sys
+    import time
+    from pathlib import Path
+
+    args = sys.argv[1:]
+    output = Path(args[-1])
+    state_path = Path(os.environ["FAKE_STATE"])
+    log_path = Path(os.environ["FAKE_LOG"])
+    mode = os.environ.get("FAKE_MODE", "wait")
+
+    count = int(state_path.read_text()) if state_path.exists() else 0
+    state_path.write_text(str(count + 1))
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args, ensure_ascii=False) + "\\n")
+
+    url = args[args.index("-i") + 1] if "-i" in args else ""
+
+    if mode == "fail_once" and count == 0:
+        print("Error opening input file " + url + ".", file=sys.stderr, flush=True)
+        sys.exit(1)
+
+    output.write_bytes(b"partial")
+
+    running = True
+
+    def on_sigint(signum, frame):
+        global running
+        running = False
+
+    signal.signal(signal.SIGINT, on_sigint)
+    while running:
+        time.sleep(0.02)
+
+    with output.open("ab") as fh:
+        fh.write(b"|finalized")
+    sys.exit(0)
+    """
+)
+
+
+class TempCwdMixin:
+    def setUp(self):
+        self._old_cwd = os.getcwd()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        os.chdir(self.tmp_path)
+
+    def tearDown(self):
+        os.chdir(self._old_cwd)
+        self._tmp.cleanup()
+
+
+class ConfigTests(TempCwdMixin, unittest.TestCase):
+    def write_env(self, content: str, name: str = "env") -> Path:
+        path = self.tmp_path / name
+        path.write_text(textwrap.dedent(content).strip() + "\n", encoding="utf-8")
+        return path
+
+    def test_load_full_config_with_multiple_cameras(self):
+        path = self.write_env(
+            """
+            # comment
+            export SEGMENT_SECONDS=30
+            CAMERA=cam-1=rtsp://user:p%40ss@192.168.1.10:554/stream?channel=1&subtype=0
+            CAMERA="cam-2=rtsp://192.168.1.11/live"
+            RECORDINGS_DIR=./recordings
+            RECONNECT_SECONDS=1.5
+            DISK_MIN_FREE_MB=128
+            FFMPEG_BIN=/opt/bin/ffmpeg
+            FFMPEG_INPUT_ARGS="-rtsp_transport tcp -timeout 10000000"
+            FFMPEG_OUTPUT_ARGS="-c copy -map '0:v?' -map 0:a?"
+            """
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(path)
+
+        self.assertEqual([c.name for c in cfg.cameras], ["cam-1", "cam-2"])
+        self.assertEqual(
+            cfg.cameras[0].url,
+            "rtsp://user:p%40ss@192.168.1.10:554/stream?channel=1&subtype=0",
+        )
+        self.assertEqual(cfg.recordings_dir, (self.tmp_path / "recordings").resolve())
+        self.assertEqual(cfg.segment_seconds, 30)
+        self.assertEqual(cfg.reconnect_seconds, 1.5)
+        self.assertEqual(cfg.disk_min_free_mb, 128)
+        self.assertEqual(cfg.ffmpeg_bin, "/opt/bin/ffmpeg")
+        self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
+        self.assertEqual(cfg.ffmpeg_output_args, ["-c", "copy", "-map", "0:v?", "-map", "0:a?"])
+
+    def test_defaults_and_environment_override(self):
+        path = self.write_env("CAMERA=cam-1=rtsp://127.0.0.1:554/live")
+        with mock.patch.dict(os.environ, {"SEGMENT_SECONDS": "42"}, clear=False):
+            for key in mamoru.SCALAR_KEYS - {"SEGMENT_SECONDS"}:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(path)
+        self.assertEqual(cfg.recordings_dir, (self.tmp_path / "recordings").resolve())
+        self.assertEqual(cfg.segment_seconds, 42)
+        self.assertEqual(cfg.reconnect_seconds, 3.0)
+        self.assertEqual(cfg.disk_min_free_mb, 500)
+        self.assertEqual(cfg.ffmpeg_bin, "ffmpeg")
+        self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
+        self.assertIn("-c", cfg.ffmpeg_output_args)
+        self.assertIn("copy", cfg.ffmpeg_output_args)
+
+    def test_default_config_prefers_env_then_dotenv(self):
+        env_path = self.write_env("CAMERA=cam-env=rtsp://127.0.0.1/live\nRECORDINGS_DIR=./from-env", "env")
+        self.write_env("CAMERA=cam-dot=rtsp://127.0.0.1/live\nRECORDINGS_DIR=./from-dot", ".env")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(None)
+        self.assertEqual(cfg.cameras[0].name, "cam-env")
+        self.assertEqual(cfg.recordings_dir, (self.tmp_path / "from-env").resolve())
+        self.assertTrue(env_path.exists())
+
+        env_path.unlink()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(None)
+        self.assertEqual(cfg.cameras[0].name, "cam-dot")
+
+    def test_errors_do_not_leak_url_or_credentials(self):
+        cases = [
+            ("CAMERA=cam-1=http://alice:TopSecret@127.0.0.1/live", "TopSecret"),
+            ("CAMERA=cam-1=rtsp://127.0.0.1/live\nCAMERA=cam-1=rtsp://127.0.0.1/other", "TopSecret"),
+            ("CAMERA='not-a-pair'", "TopSecret"),
+        ]
+        for content, secret in cases:
+            path = self.write_env(content)
+            with self.assertRaises(mamoru.ConfigError) as ctx:
+                mamoru.load_config(path)
+            self.assertNotIn(secret, str(ctx.exception))
+
+        bad_url = "ftp://alice:TopSecret@127.0.0.1/live"
+        bad_url_path = self.write_env(f"CAMERA=cam-1={bad_url}")
+        with self.assertRaises(mamoru.ConfigError) as ctx:
+            mamoru.load_config(bad_url_path)
+        self.assertNotIn(bad_url, str(ctx.exception))
+        self.assertNotIn("TopSecret", str(ctx.exception))
+
+    def test_invalid_settings_and_unknown_key(self):
+        valid_camera = "CAMERA=cam-1=rtsp://127.0.0.1/live\n"
+        bad_contents = [
+            valid_camera + "SEGMENT_SECONDS=0",
+            valid_camera + "SEGMENT_SECONDS=abc",
+            valid_camera + "RECONNECT_SECONDS=-1",
+            valid_camera + "DISK_MIN_FREE_MB=-5",
+            valid_camera + "UNKNOWN_KEY=1",
+            valid_camera + "CAMERA=bad name=rtsp://127.0.0.1/live",
+            valid_camera + "CAMERA=../escape=rtsp://127.0.0.1/live",
+            valid_camera + "FFMPEG_INPUT_ARGS='unterminated",
+        ]
+        for content in bad_contents:
+            path = self.write_env(content)
+            with self.subTest(content=content):
+                with self.assertRaises(mamoru.ConfigError):
+                    mamoru.load_config(path)
+
+        with self.assertRaises(mamoru.ConfigError):
+            mamoru.load_config(self.tmp_path / "missing-env")
+
+
+class UtilityTests(unittest.TestCase):
+    def test_redactor_removes_rtsp_urls_and_credentials(self):
+        redactor = mamoru.Redactor(["rtsp://alice:TopSecret@10.0.0.5:554/live/main"])
+        text = (
+            "Error opening input file rtsp://alice:TopSecret@10.0.0.5:554/live/main. "
+            "Tried rtsps://bob:OtherSecret@cam.local/stream?token=abc123: 401"
+        )
+        result = redactor.redact(text)
+        self.assertNotIn("TopSecret", result)
+        self.assertNotIn("OtherSecret", result)
+        self.assertNotIn("token", result)
+        self.assertEqual(result.count("<rtsp-url>"), 2)
+
+    def test_next_output_path_contains_camera_and_time_and_avoids_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            now = datetime(2026, 12, 24, 8, 0, 0)
+            first = mamoru.next_output_path(out, "camera-01", now)
+            self.assertEqual(first.name, "camera-01_20261224_080000.mkv")
+            first.write_bytes(b"x")
+            second = mamoru.next_output_path(out, "camera-01", now)
+            self.assertEqual(second.name, "camera-01_20261224_080000_1.mkv")
+
+    def test_ffmpeg_command_uses_segment_copy_and_no_overwrite(self):
+        config = mamoru.Config(
+            cameras=[],
+            recordings_dir=Path("/tmp/recordings"),
+            segment_seconds=300,
+            reconnect_seconds=3.0,
+            disk_min_free_mb=500,
+            ffmpeg_bin="ffmpeg",
+            ffmpeg_input_args=["-rtsp_transport", "tcp"],
+            ffmpeg_output_args=["-c", "copy"],
+        )
+        camera = mamoru.CameraConfig("camera-01", "rtsp://127.0.0.1/live")
+        cmd = mamoru.build_ffmpeg_command(config, camera, Path("/tmp/out.mkv"))
+        self.assertEqual(cmd[0], "ffmpeg")
+        self.assertIn("-nostdin", cmd)
+        self.assertEqual(cmd[cmd.index("-i") + 1], camera.url)
+        self.assertEqual(cmd[cmd.index("-t") + 1], "300")
+        self.assertEqual(cmd[-4:], ["-c", "copy", "-n", "/tmp/out.mkv"])
+
+
+class DiskGuardTests(unittest.TestCase):
+    def test_warns_once_and_recovers_with_hysteresis_free(self):
+        logger = mamoru.logging.getLogger("test.disk")
+        guard = mamoru.DiskGuard(Path("/tmp"), 500, logger=logger)
+        low = SimpleNamespace(free=100 * mamoru.MIB)
+        ok = SimpleNamespace(free=1000 * mamoru.MIB)
+
+        with mock.patch("mamoru.shutil.disk_usage", return_value=low):
+            with self.assertLogs(logger, level="WARNING") as logs:
+                self.assertTrue(guard.check())
+            self.assertTrue(guard.is_low())
+            self.assertEqual(len(logs.output), 1)
+            self.assertTrue(guard.check())
+            self.assertEqual(len(logs.output), 1)
+
+        with mock.patch("mamoru.shutil.disk_usage", return_value=SimpleNamespace(free=499 * mamoru.MIB)):
+            self.assertTrue(guard.is_low())
+            self.assertTrue(guard.check())
+
+        with mock.patch("mamoru.shutil.disk_usage", return_value=ok):
+            with self.assertLogs(logger, level="INFO") as logs:
+                self.assertFalse(guard.check())
+            self.assertFalse(guard.is_low())
+            self.assertTrue(any("恢复" in line for line in logs.output))
+
+    def test_disk_usage_error_pauses_recording(self):
+        logger = mamoru.logging.getLogger("test.disk-error")
+        guard = mamoru.DiskGuard(Path("/tmp"), 500, logger=logger)
+        with mock.patch("mamoru.shutil.disk_usage", side_effect=OSError("boom")):
+            with self.assertLogs(logger, level="ERROR"):
+                self.assertTrue(guard.check())
+            self.assertTrue(guard.is_low())
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class SupervisorIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.script = self.tmp_path / "fake-ffmpeg.py"
+        self.script.write_text(FAKE_FFMPEG, encoding="utf-8")
+        self.script.chmod(self.script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        self.state = self.tmp_path / "state.txt"
+        self.fake_log = self.tmp_path / "fake-ffmpeg.jsonl"
+        self.secret = "TopSecret123"
+        self.env_file = self.tmp_path / "env"
+        self.env_file.write_text(
+            textwrap.dedent(
+                f"""\
+                CAMERA=cam-test=rtsp://alice:{self.secret}@127.0.0.1:554/live
+                RECORDINGS_DIR=./recordings
+                SEGMENT_SECONDS=300
+                RECONNECT_SECONDS=0.1
+                DISK_MIN_FREE_MB=0
+                """
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def start_mamoru(self, extra_env=None):
+        env = os.environ.copy()
+        env.update(
+            {
+                "FFMPEG_BIN": str(self.script),
+                "FAKE_STATE": str(self.state),
+                "FAKE_LOG": str(self.fake_log),
+            }
+        )
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.Popen(
+            [sys.executable, str(REPO_ROOT / "mamoru.py"), "-c", str(self.env_file)],
+            cwd=self.tmp_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self._kill_if_running, proc)
+        return proc
+
+    @staticmethod
+    def _kill_if_running(proc):
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    def output_file(self):
+        matches = list((self.tmp_path / "recordings" / "cam-test").glob("cam-test_*.mkv"))
+        return matches[0] if matches else None
+
+    def test_sigterm_finalizes_current_segment_and_hides_credentials(self):
+        proc = self.start_mamoru()
+        self.assertTrue(_wait_until(lambda: self.output_file() and self.output_file().exists()))
+        output = self.output_file()
+        self.assertEqual(output.read_bytes(), b"partial")
+
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, msg=stderr)
+        self.assertEqual(output.read_bytes(), b"partial|finalized")
+        self.assertNotIn(self.secret, stderr)
+        self.assertNotIn(self.secret, stdout)
+        self.assertIn("收到 SIGTERM", stderr)
+        self.assertIn("已停止录像", stderr)
+        self.assertTrue(output.name.startswith("cam-test_"))
+        self.assertTrue(output.name.endswith(".mkv"))
+
+    def test_abnormal_exit_restarts_and_redacts_ffmpeg_stderr(self):
+        proc = self.start_mamoru({"FAKE_MODE": "fail_once"})
+        self.assertTrue(
+            _wait_until(
+                lambda: self.output_file() is not None and self.output_file().read_bytes() == b"partial"
+            ),
+            msg="fake ffmpeg was not restarted after its first failure",
+        )
+        self.assertEqual(int(self.state.read_text()), 2)
+
+        proc.send_signal(signal.SIGTERM)
+        _stdout, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, msg=stderr)
+        self.assertEqual(self.output_file().read_bytes(), b"partial|finalized")
+        self.assertNotIn(self.secret, stderr)
+        self.assertIn("<rtsp-url>", stderr)
+        self.assertIn("异常退出", stderr)
+        self.assertEqual(int(self.state.read_text()), 2)
+
+        calls = [json.loads(line) for line in self.fake_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][calls[0].index("-i") + 1], f"rtsp://alice:{self.secret}@127.0.0.1:554/live")
+
+    def test_low_disk_prevents_ffmpeg_from_starting(self):
+        # Override the env file threshold through the process environment.
+        proc = self.start_mamoru({"DISK_MIN_FREE_MB": "999999999"})
+        time.sleep(0.8)
+        self.assertIsNone(proc.poll())
+        self.assertFalse(self.fake_log.exists())
+        proc.send_signal(signal.SIGTERM)
+        _stdout, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, msg=stderr)
+        self.assertIn("磁盘剩余空间不足", stderr)
+        self.assertFalse(self.fake_log.exists())
+
+    def test_low_disk_during_recording_finalizes_pauses_and_resumes(self):
+        class ToggleGuard:
+            def __init__(self):
+                self.low = threading.Event()
+
+            def is_low(self):
+                return self.low.is_set()
+
+        out_dir = self.tmp_path / "recordings" / "cam-test"
+        out_dir.mkdir(parents=True)
+        guard = ToggleGuard()
+        stop_event = threading.Event()
+        camera = mamoru.CameraConfig("cam-test", f"rtsp://alice:{self.secret}@127.0.0.1:554/live")
+        config = mamoru.Config(
+            cameras=[camera],
+            recordings_dir=self.tmp_path / "recordings",
+            segment_seconds=300,
+            reconnect_seconds=0.1,
+            disk_min_free_mb=0,
+            ffmpeg_bin=str(self.script),
+            ffmpeg_input_args=["-rtsp_transport", "tcp"],
+            ffmpeg_output_args=["-c", "copy"],
+        )
+        redactor = mamoru.Redactor([camera.url])
+
+        def files():
+            return sorted(out_dir.glob("*.mkv"))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FAKE_STATE": str(self.state),
+                "FAKE_LOG": str(self.fake_log),
+                "FAKE_MODE": "wait",
+            },
+        ):
+            thread = threading.Thread(
+                target=mamoru.camera_worker,
+                args=(camera, config, stop_event, guard, redactor),
+                name="camera-cam-test",
+            )
+            thread.start()
+            try:
+                self.assertTrue(_wait_until(lambda: len(files()) == 1 and files()[0].read_bytes() == b"partial"))
+                first = files()[0]
+
+                guard.low.set()
+                self.assertTrue(_wait_until(lambda: first.read_bytes() == b"partial|finalized"))
+                time.sleep(0.4)
+                self.assertEqual(len(files()), 1)
+                self.assertTrue(thread.is_alive())
+
+                guard.low.clear()
+                self.assertTrue(_wait_until(lambda: len(files()) == 2 and files()[1].exists()))
+                self.assertEqual(int(self.state.read_text()), 2)
+
+                stop_event.set()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(files()[0].read_bytes(), b"partial|finalized")
+                self.assertEqual(files()[1].read_bytes(), b"partial|finalized")
+                self.assertEqual(len(files()), 2)
+            finally:
+                stop_event.set()
+                if thread.is_alive():
+                    thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()
