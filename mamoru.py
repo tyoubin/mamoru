@@ -38,6 +38,37 @@ DEFAULT_FFMPEG_OUTPUT_ARGS = (
     "-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero "
     f"-bsf:v '{TIMESTAMP_FIX_BSF}' -bsf:a '{TIMESTAMP_FIX_BSF}'"
 )
+DEFAULT_VIDEO_ENCODER = "auto"
+# Encoder-agnostic quality scale (1-100, higher is better). VideoToolbox uses
+# this directly with -q:v; CRF/CQ/QP-based encoders map it to 0-51 (55 -> 27).
+DEFAULT_VIDEO_QUALITY = 55
+VIDEO_QUALITY_MAX = 100
+# Long GOP (~10 s at 15 fps) avoids frequent keyframes while keeping segments
+# seekable. Rate control is constant quality (not an average bitrate target),
+# so static scenes spend far fewer bits while moving subjects stay sharp.
+ENCODER_GOP = 150
+VIDEO_ENCODER_RE = re.compile(r"^[A-Za-z0-9_]+$")
+# Substrings (lowercased) marking an FFmpeg encoder/device failure, as opposed
+# to an RTSP/network failure. Used to fall back to the next encoder candidate.
+_ENCODER_ERROR_HINTS = (
+    "unknown encoder",
+    "error selecting an encoder",
+    "encoder not found",
+    "error initializing output stream",
+    "failed to initialize encoder",
+    "could not open codec",
+    "cannot open codec",
+    "failed to open codec",
+    "device creation failed",
+    "failed to create device",
+    "videotoolbox",
+    "nvenc",
+    "qsv",
+    "vaapi",
+    "v4l2m2m",
+    "libx265",
+    "libx264",
+)
 
 REQUIRED_STOP_TIMEOUT = 15  # seconds to let FFmpeg finalize a segment
 FORCED_STOP_TIMEOUT = 5  # seconds after SIGTERM before SIGKILL
@@ -64,6 +95,8 @@ class Config:
     ffmpeg_bin: str
     ffmpeg_input_args: list[str]
     ffmpeg_output_args: list[str]
+    video_encoder: str = DEFAULT_VIDEO_ENCODER
+    video_quality: int = DEFAULT_VIDEO_QUALITY
 
 
 SCALAR_KEYS = {
@@ -74,6 +107,8 @@ SCALAR_KEYS = {
     "FFMPEG_BIN",
     "FFMPEG_INPUT_ARGS",
     "FFMPEG_OUTPUT_ARGS",
+    "VIDEO_ENCODER",
+    "VIDEO_QUALITY",
 }
 KNOWN_KEYS = SCALAR_KEYS | {"CAMERA"}
 CAMERA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -334,7 +369,21 @@ def load_config(config_path: Optional[Path]) -> Config:
     if not ffmpeg_bin:
         raise ConfigError("FFMPEG_BIN cannot be empty")
     input_raw = values.get("FFMPEG_INPUT_ARGS", DEFAULT_FFMPEG_INPUT_ARGS)
-    output_raw = values.get("FFMPEG_OUTPUT_ARGS", DEFAULT_FFMPEG_OUTPUT_ARGS)
+    video_encoder = values.get("VIDEO_ENCODER", DEFAULT_VIDEO_ENCODER).strip().lower()
+    if video_encoder not in ("auto", "copy") and not VIDEO_ENCODER_RE.match(video_encoder):
+        raise ConfigError("VIDEO_ENCODER must be 'auto', 'copy', or an FFmpeg encoder name")
+    video_quality = _positive_int(
+        "VIDEO_QUALITY",
+        values.get("VIDEO_QUALITY", str(DEFAULT_VIDEO_QUALITY)).strip(),
+    )
+    if video_quality > VIDEO_QUALITY_MAX:
+        raise ConfigError(f"VIDEO_QUALITY must be between 1 and {VIDEO_QUALITY_MAX}")
+    # An explicit FFMPEG_OUTPUT_ARGS (env file or process environment) is a
+    # full override and takes precedence over the VIDEO_ENCODER profiles.
+    if "FFMPEG_OUTPUT_ARGS" in values:
+        ffmpeg_output_args = _split_args("FFMPEG_OUTPUT_ARGS", values["FFMPEG_OUTPUT_ARGS"])
+    else:
+        ffmpeg_output_args = []
 
     return Config(
         cameras=cameras,
@@ -344,7 +393,9 @@ def load_config(config_path: Optional[Path]) -> Config:
         disk_min_free_mb=disk_min_free_mb,
         ffmpeg_bin=ffmpeg_bin,
         ffmpeg_input_args=_split_args("FFMPEG_INPUT_ARGS", input_raw),
-        ffmpeg_output_args=_split_args("FFMPEG_OUTPUT_ARGS", output_raw),
+        ffmpeg_output_args=ffmpeg_output_args,
+        video_encoder=video_encoder,
+        video_quality=video_quality,
     )
 
 
@@ -361,9 +412,132 @@ class Redactor:
         return RTSP_URL_RE.sub("<rtsp-url>", text)
 
 
+def encoder_candidates(video_encoder: str) -> list[str]:
+    """Ordered encoder fallback chain for a VIDEO_ENCODER setting.
+
+    Hardware encoders are tried first (VideoToolbox on macOS, NVENC/QSV/AMF/
+    VAAPI elsewhere); software libx265/libx264 are the portable fallback.
+    An explicitly named encoder falls back to software if it fails.
+    """
+    setting = (video_encoder or DEFAULT_VIDEO_ENCODER).lower()
+    if setting == "copy":
+        chain = ["copy"]
+    elif setting == "auto":
+        if sys.platform == "darwin":
+            chain = ["hevc_videotoolbox", "libx265", "libx264"]
+        elif sys.platform == "win32":
+            chain = ["hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265", "libx264"]
+        elif sys.platform.startswith("linux"):
+            chain = [
+                "hevc_nvenc",
+                "hevc_qsv",
+                "hevc_vaapi",
+                "hevc_v4l2m2m",
+                "libx265",
+                "libx264",
+            ]
+        else:
+            chain = ["libx265", "libx264"]
+    else:
+        chain = [setting, "libx265", "libx264"]
+    seen: set[str] = set()
+    unique: list[str] = []
+    for name in chain:
+        if name not in seen:
+            seen.add(name)
+            unique.append(name)
+    return unique
+
+
+def _quality_to_crf(quality: int) -> int:
+    """Map VIDEO_QUALITY (1-100, higher is better) to CRF/CQ/QP (0-51)."""
+    return max(0, min(51, round((VIDEO_QUALITY_MAX - quality) * 0.6)))
+
+
+def build_encoder_args(encoder: str, quality: int) -> tuple[list[str], list[str]]:
+    """Return (pre-input args, output args) for one encoder candidate.
+
+    Encoding uses constant-quality rate control instead of an average bitrate
+    target: static scenes spend far fewer bits on sensor noise, while moving
+    people get the bits they need to stay sharp. Resolution and frame rate
+    are kept untouched and audio is stream-copied.
+    """
+    if encoder == "copy":
+        return [], _split_args("FFMPEG_OUTPUT_ARGS", DEFAULT_FFMPEG_OUTPUT_ARGS)
+    crf = _quality_to_crf(quality)
+    gop = ["-g", str(ENCODER_GOP)]
+    pre_input_args: list[str] = []
+    if encoder == "hevc_videotoolbox":
+        # -q:v selects VideoToolbox constant-quality mode. Do not add -b:v or
+        # -maxrate here: those switch it back to average-bitrate rate control.
+        encoder_args = ["-c:v", encoder, "-q:v", str(quality), *gop]
+    elif encoder == "hevc_nvenc":
+        encoder_args = [
+            "-c:v", encoder, "-preset", "p4", "-rc", "vbr",
+            "-cq", str(crf), "-b:v", "0", *gop,
+        ]
+    elif encoder == "hevc_qsv":
+        pre_input_args = ["-init_hw_device", "qsv=qsv:0", "-filter_hw_device", "qsv"]
+        encoder_args = [
+            "-vf", "format=nv12,hwupload=qsv", "-c:v", encoder,
+            "-preset", "medium", "-global_quality", str(crf), *gop,
+        ]
+    elif encoder == "hevc_vaapi":
+        pre_input_args = [
+            "-init_hw_device", "vaapi=va:/dev/dri/renderD128",
+            "-filter_hw_device", "va",
+        ]
+        encoder_args = [
+            "-vf", "format=nv12,hwupload", "-c:v", encoder,
+            "-rc_mode", "CQP", "-qp", str(crf), *gop,
+        ]
+    elif encoder == "hevc_amf":
+        encoder_args = [
+            "-c:v", encoder, "-quality", "balanced", "-rc", "cqp",
+            "-qp_i", str(crf), "-qp_p", str(crf), "-qp_b", str(crf), *gop,
+        ]
+    elif encoder == "hevc_v4l2m2m":
+        encoder_args = ["-c:v", encoder, "-q:v", str(crf), *gop]
+    elif encoder in ("libx265", "libx264"):
+        encoder_args = [
+            "-c:v", encoder, "-preset", "veryfast", "-crf", str(crf), *gop,
+        ]
+    else:
+        encoder_args = ["-c:v", encoder, "-q:v", str(crf), *gop]
+    output_args = [
+        "-map", "0:v?",
+        "-map", "0:a?",
+        *encoder_args,
+        "-c:a", "copy",
+        "-avoid_negative_ts", "make_zero",
+        "-bsf:v", TIMESTAMP_FIX_BSF,
+        "-bsf:a", TIMESTAMP_FIX_BSF,
+    ]
+    return pre_input_args, output_args
+
+
+def _looks_like_encoder_failure(stderr_lines: list[str], encoder: str) -> bool:
+    """True when captured FFmpeg stderr indicates an encoder/device failure."""
+    needle = encoder.lower()
+    for line in stderr_lines:
+        lowered = line.lower()
+        if needle in lowered or any(hint in lowered for hint in _ENCODER_ERROR_HINTS):
+            return True
+    return False
+
+
 def build_ffmpeg_command(
-    config: Config, camera: CameraConfig, output_path: Path
+    config: Config,
+    camera: CameraConfig,
+    output_path: Path,
+    video_encoder: Optional[str] = None,
 ) -> list[str]:
+    if config.ffmpeg_output_args:
+        pre_input_args: list[str] = []
+        output_args = config.ffmpeg_output_args
+    else:
+        encoder = video_encoder or encoder_candidates(config.video_encoder)[0]
+        pre_input_args, output_args = build_encoder_args(encoder, config.video_quality)
     return [
         config.ffmpeg_bin,
         "-hide_banner",
@@ -372,11 +546,12 @@ def build_ffmpeg_command(
         "-loglevel",
         "warning",
         *config.ffmpeg_input_args,
+        *pre_input_args,
         "-i",
         camera.url,
         "-t",
         str(config.segment_seconds),
-        *config.ffmpeg_output_args,
+        *output_args,
         "-n",
         str(output_path),
     ]
@@ -446,12 +621,16 @@ def _pump_stderr(
     stream,
     redactor: Redactor,
     logger: logging.Logger,
+    captured: Optional[list[str]] = None,
 ) -> None:
     try:
         for raw_line in iter(stream.readline, ""):
             line = redactor.redact(raw_line.replace("\r", "").strip())
             if line:
                 logger.warning("ffmpeg: %s", line)
+                if captured is not None:
+                    captured.append(line)
+                    del captured[:-100]
     except (OSError, ValueError):
         pass
     finally:
@@ -466,10 +645,11 @@ def _start_log_thread(
     camera_name: str,
     redactor: Redactor,
     logger: logging.Logger,
+    captured: Optional[list[str]] = None,
 ) -> threading.Thread:
     thread = threading.Thread(
         target=_pump_stderr,
-        args=(proc.stderr, redactor, logger),
+        args=(proc.stderr, redactor, logger, captured),
         name=f"ffmpeg-log-{camera_name}",
         daemon=True,
     )
@@ -528,6 +708,9 @@ def camera_worker(
 ) -> None:
     out_dir = config.recordings_dir / camera.name
     log = logging.getLogger(f"mamoru.{camera.name}")
+    # Explicit FFMPEG_OUTPUT_ARGS is used verbatim with no encoder fallback.
+    candidates = [] if config.ffmpeg_output_args else encoder_candidates(config.video_encoder)
+    encoder_index = 0
 
     while not stop_event.is_set():
         if disk_guard.is_low():
@@ -535,7 +718,8 @@ def camera_worker(
             continue
 
         output_path = next_output_path(out_dir, camera.name)
-        command = build_ffmpeg_command(config, camera, output_path)
+        active_encoder = candidates[min(encoder_index, len(candidates) - 1)] if candidates else None
+        command = build_ffmpeg_command(config, camera, output_path, video_encoder=active_encoder)
         try:
             proc = subprocess.Popen(
                 command,
@@ -559,7 +743,8 @@ def camera_worker(
             continue
 
         log.info("segment started: %s", output_path.name)
-        stderr_thread = _start_log_thread(proc, camera.name, redactor, log)
+        stderr_lines: list[str] = []
+        stderr_thread = _start_log_thread(proc, camera.name, redactor, log, stderr_lines)
 
         stop_reason: Optional[str] = None
         while proc.poll() is None:
@@ -595,6 +780,21 @@ def camera_worker(
 
         if stop_event.is_set():
             break
+
+        if (
+            candidates
+            and active_encoder is not None
+            and encoder_index < len(candidates) - 1
+            and _looks_like_encoder_failure(stderr_lines, active_encoder)
+        ):
+            encoder_index += 1
+            log.warning(
+                "encoder %s failed (code %s); falling back to %s for this camera",
+                active_encoder,
+                returncode,
+                candidates[encoder_index],
+            )
+            continue
 
         log.warning(
             "ffmpeg exited unexpectedly (code %s); reconnecting in %.1f seconds",
@@ -636,14 +836,24 @@ def run_recorder(config: Config) -> int:
     signal.signal(signal.SIGINT, handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
+    if config.ffmpeg_output_args:
+        encoder_label = "custom FFMPEG_OUTPUT_ARGS"
+    else:
+        encoder_label = "%s (first: %s)" % (
+            config.video_encoder,
+            encoder_candidates(config.video_encoder)[0],
+        )
     LOG.info(
         "starting recording: cameras=%s, output_dir=%s, segment=%d s, "
-        "reconnect_interval=%.1f s, disk_threshold=%d MiB",
+        "reconnect_interval=%.1f s, disk_threshold=%d MiB, "
+        "video_encoder=%s, video_quality=%d",
         ", ".join(camera.name for camera in config.cameras),
         config.recordings_dir,
         config.segment_seconds,
         config.reconnect_seconds,
         config.disk_min_free_mb,
+        encoder_label,
+        config.video_quality,
     )
 
     disk_guard.check()

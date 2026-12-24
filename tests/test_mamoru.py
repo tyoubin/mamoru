@@ -176,23 +176,10 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
         self.assertEqual(cfg.disk_min_free_mb, 500)
         self.assertEqual(cfg.ffmpeg_bin, "ffmpeg")
         self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
-        self.assertEqual(
-            cfg.ffmpeg_output_args,
-            [
-                "-c",
-                "copy",
-                "-map",
-                "0:v?",
-                "-map",
-                "0:a?",
-                "-avoid_negative_ts",
-                "make_zero",
-                "-bsf:v",
-                mamoru.TIMESTAMP_FIX_BSF,
-                "-bsf:a",
-                mamoru.TIMESTAMP_FIX_BSF,
-            ],
-        )
+        # No explicit FFMPEG_OUTPUT_ARGS: the VIDEO_ENCODER profile applies.
+        self.assertEqual(cfg.ffmpeg_output_args, [])
+        self.assertEqual(cfg.video_encoder, "auto")
+        self.assertEqual(cfg.video_quality, 55)
         self.assertEqual(
             mamoru.TIMESTAMP_FIX_BSF,
             r"setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)",
@@ -201,10 +188,11 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
     def test_env_sample_matches_default_output_args(self):
         sample = REPO_ROOT / "env.sample"
         entries = dict(mamoru.parse_env_file(sample))
-        self.assertEqual(
-            mamoru._split_args("FFMPEG_OUTPUT_ARGS", entries["FFMPEG_OUTPUT_ARGS"]),
-            mamoru._split_args("FFMPEG_OUTPUT_ARGS", mamoru.DEFAULT_FFMPEG_OUTPUT_ARGS),
-        )
+        # The sample relies on the built-in VIDEO_ENCODER profiles; the
+        # verbatim FFMPEG_OUTPUT_ARGS override is present only as a comment.
+        self.assertEqual(entries["VIDEO_ENCODER"], mamoru.DEFAULT_VIDEO_ENCODER)
+        self.assertEqual(int(entries["VIDEO_QUALITY"]), mamoru.DEFAULT_VIDEO_QUALITY)
+        self.assertNotIn("FFMPEG_OUTPUT_ARGS", entries)
 
     def test_default_config_prefers_env_then_dotenv(self):
         env_path = self.write_env("CAMERA=cam-env=rtsp://127.0.0.1/live\nRECORDINGS_DIR=./from-env", "env")
@@ -260,6 +248,9 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
             valid_camera + "CAMERA=bad name=rtsp://127.0.0.1/live",
             valid_camera + "CAMERA=../escape=rtsp://127.0.0.1/live",
             valid_camera + "FFMPEG_INPUT_ARGS='unterminated",
+            valid_camera + "VIDEO_QUALITY=0",
+            valid_camera + "VIDEO_QUALITY=101",
+            valid_camera + "VIDEO_ENCODER=bad name",
         ]
         for content in bad_contents:
             path = self.write_env(content)
@@ -312,6 +303,44 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-i") + 1], camera.url)
         self.assertEqual(cmd[cmd.index("-t") + 1], "300")
         self.assertEqual(cmd[-4:], ["-c", "copy", "-n", "/tmp/out.mkv"])
+
+
+    def test_encoders_use_constant_quality_instead_of_average_bitrate(self):
+        pre, args = mamoru.build_encoder_args("hevc_videotoolbox", 55)
+        self.assertEqual(pre, [])
+        self.assertEqual(args[args.index("-q:v") + 1], "55")
+        for option in ("-b:v", "-maxrate", "-bufsize"):
+            self.assertNotIn(option, args)
+
+        pre, args = mamoru.build_encoder_args("libx265", 55)
+        self.assertEqual(pre, [])
+        self.assertEqual(args[args.index("-crf") + 1], "27")
+        self.assertNotIn("-b:v", args)
+        self.assertNotIn("-maxrate", args)
+        self.assertEqual(args[args.index("-bsf:v") + 1], mamoru.TIMESTAMP_FIX_BSF)
+        self.assertEqual(args[args.index("-bsf:a") + 1], mamoru.TIMESTAMP_FIX_BSF)
+
+        self.assertEqual(mamoru._quality_to_crf(100), 0)
+        self.assertEqual(mamoru._quality_to_crf(1), 51)
+
+    def test_quality_setting_reaches_videotoolbox_command(self):
+        config = mamoru.Config(
+            cameras=[],
+            recordings_dir=Path("/tmp/recordings"),
+            segment_seconds=300,
+            reconnect_seconds=3.0,
+            disk_min_free_mb=500,
+            ffmpeg_bin="ffmpeg",
+            ffmpeg_input_args=["-rtsp_transport", "tcp"],
+            ffmpeg_output_args=[],
+            video_encoder="hevc_videotoolbox",
+            video_quality=60,
+        )
+        camera = mamoru.CameraConfig("camera-01", "rtsp://127.0.0.1/live")
+        cmd = mamoru.build_ffmpeg_command(config, camera, Path("/tmp/out.mkv"))
+        self.assertEqual(cmd[cmd.index("-q:v") + 1], "60")
+        self.assertNotIn("-b:v", cmd)
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
 
 
 class DiskGuardTests(unittest.TestCase):

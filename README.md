@@ -1,6 +1,6 @@
 # mamoru — Lightweight RTSP Recorder
 
-`mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to copy camera streams directly into a local directory without re-encoding, and it performs no uploading. It needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
+`mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to record camera streams into a local directory; by default it re-encodes video with a hardware HEVC encoder in constant-quality mode (falling back to software) and stream-copies audio. It performs no uploading, and it needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
 
 ## Requirements
 
@@ -92,7 +92,9 @@ Parsing rules:
 | `DISK_MIN_FREE_MB` | No | `500` | Pause recording when free disk space falls below this value (MiB); resume automatically after space recovers. |
 | `FFMPEG_BIN` | No | `ffmpeg` | FFmpeg executable path or command name. |
 | `FFMPEG_INPUT_ARGS` | No | `-rtsp_transport tcp -timeout 10000000` | Extra FFmpeg arguments placed before `-i`. `-timeout` is in microseconds. |
-| `FFMPEG_OUTPUT_ARGS` | No | `-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero -bsf:v 'setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)' -bsf:a 'setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)'` | Extra FFmpeg arguments placed after the input and before the output file. Stream copy by default, with timestamp repair on video and audio. |
+| `VIDEO_ENCODER` | No | `auto` | `auto` prefers hardware HEVC (VideoToolbox on macOS; NVENC/QSV/AMF/VAAPI on Windows/Linux) and falls back to `libx265`/`libx264` (or `libx264` if needed). `copy` stream-copies video without re-encoding. Any FFmpeg encoder name may also be given. |
+| `VIDEO_QUALITY` | No | `55` | Constant-quality level from `1` to `100` (higher is better). VideoToolbox uses it as `-q:v`; CRF/CQ/QP encoders map it to `0`-`51` (`55` maps to `27`). Lower for smaller files, raise for more detail. |
+| `FFMPEG_OUTPUT_ARGS` | No | unset (encoder profiles apply) | Advanced override: when set, these arguments are passed verbatim instead of the `VIDEO_ENCODER` profiles (with no automatic encoder fallback). Include the `setts` bitstream filters if needed. |
 
 See [`env.sample`](env.sample) for a complete template.
 
@@ -100,8 +102,10 @@ Notes:
 
 - `CAMERA` lines come only from the env file. Other scalar settings can be overridden by same-named process environment variables.
 - On older FFmpeg builds that use `-stimeout` instead of `-timeout`, adjust `FFMPEG_INPUT_ARGS`.
-- The default `FFMPEG_OUTPUT_ARGS` contains `setts` bitstream filters on video and audio. Some RTSP streams intermittently deliver packets with an unset PTS; these filters replace a missing PTS with the packet's DTS before muxing, preventing noisy and potentially unsupported `Timestamps are unset in a packet` warnings from FFmpeg. If you override `FFMPEG_OUTPUT_ARGS`, keep these two `-bsf` options (and FFmpeg 4.4+). Keep the single quotes around each `setts=...` argument so the comma escapes survive argument splitting.
+- The built-in encoder profiles use constant-quality rate control rather than an average bitrate target. A static scene therefore spends very few bits, while moving people get the bits they need to stay sharp. Resolution and frame rate are preserved, and audio is stream-copied. The profiles also keep the `setts` bitstream filters on video and audio: some RTSP streams intermittently deliver packets with an unset PTS, and the filters replace a missing PTS with the packet's DTS before muxing, preventing noisy and potentially unsupported `Timestamps are unset in a packet` warnings from FFmpeg.
+- If `FFMPEG_OUTPUT_ARGS` is set, it replaces the encoder profiles completely (including the `setts` filters). Keep those two `-bsf` options (and FFmpeg 4.4+) when overriding; the single quotes around each `setts=...` argument preserve the comma escapes through argument splitting.
 - The output extension is fixed to `.mkv`; if you change `FFMPEG_OUTPUT_ARGS`, keep the container compatible with Matroska (or know exactly what you are doing).
+- `VIDEO_ENCODER` accepts `auto`, `copy`, or an FFmpeg encoder name (letters, digits, underscores). A failed hardware encoder triggers automatic fallback to the next candidate for that camera. `VIDEO_QUALITY` is ignored when `VIDEO_ENCODER=copy`, and both settings have no effect when `FFMPEG_OUTPUT_ARGS` is set.
 
 ### Special Characters and Passwords in RTSP URLs
 
@@ -189,6 +193,7 @@ Coverage includes:
 
 - env parsing, defaults, environment-variable overrides, quoting, literal handling of shell metacharacters, and no credential leaks in error messages;
 - default timestamp-repair `setts` bitstream filters on video and audio, including comma escaping and agreement between built-in defaults and `env.sample`;
+- constant-quality encoder arguments (`-q:v` for VideoToolbox, CRF/CQ mapping for software and hardware encoders) without average-bitrate options, plus `VIDEO_QUALITY` validation;
 - percent-encoding of special characters in credentials (`@`, `*`, `:`, spaces, `!`, `$`) while preserving existing `%HH` escapes;
 - log redaction for configured and arbitrary RTSP URLs with credentials;
 - file names containing the camera identifier and timestamp, with collision avoidance;
