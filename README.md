@@ -89,7 +89,7 @@ Parsing rules:
 | `RECORDINGS_DIR` | No | `./recordings` | Root directory for recordings. |
 | `SEGMENT_SECONDS` | No | `300` | Segment length in seconds (positive integer). Default is 5 minutes. |
 | `RECONNECT_SECONDS` | No | `3` | Delay before retrying after FFmpeg exits unexpectedly. |
-| `DISK_MIN_FREE_MB` | No | `500` | Pause recording when free disk space falls below this value (MiB); resume automatically after space recovers. |
+| `RECORDINGS_MAX_SIZE_MB` | No | `500` | Maximum total size (MiB) of regular files under `RECORDINGS_DIR`. Oldest completed `.mkv` recordings are deleted as needed. `0` disables the limit. |
 | `FFMPEG_BIN` | No | `ffmpeg` | FFmpeg executable path or command name. |
 | `FFMPEG_INPUT_ARGS` | No | `-rtsp_transport tcp -timeout 10000000` | Extra FFmpeg arguments placed before `-i`. `-timeout` is in microseconds. |
 | `VIDEO_ENCODER` | No | `auto` | `auto` prefers hardware HEVC (VideoToolbox on macOS; NVENC/QSV/AMF/VAAPI on Windows/Linux) and falls back to `libx265`/`libx264` (or `libx264` if needed). `copy` stream-copies video without re-encoding. Any FFmpeg encoder name may also be given. |
@@ -140,12 +140,13 @@ Each camera is supervised by its own thread:
 4. A failure or stall of one camera affects only its own thread; other cameras keep recording.
 5. Empty 0-byte files left by failed launches are removed; non-empty partial segments are kept.
 
-### Disk Space Protection
+### Recordings Size Limit
 
-- A dedicated monitor checks free space on the recording directory's filesystem every second.
-- When free space falls below `DISK_MIN_FREE_MB`, `mamoru` logs a warning once, gracefully stops the current segment, and refuses to start new segments. When space recovers, it logs a message and automatically resumes.
-- If space is already low at startup, FFmpeg is never started.
-- Choose a threshold that leaves enough headroom for FFmpeg's output during one check interval.
+- A dedicated monitor checks the total size of regular files under `RECORDINGS_DIR` every second.
+- When the configured limit is exceeded, `mamoru` deletes completed `.mkv` recordings from oldest to newest until the directory is within the limit.
+- A recording currently being written is never deleted. If active recordings alone exceed the limit, they are finalized and recording pauses until cleanup brings the directory back under the limit.
+- Other files count toward the limit but are not deleted; if they keep the directory over limit, remove them or increase the limit.
+- Set `RECORDINGS_MAX_SIZE_MB=0` to disable size management.
 
 ### Graceful Shutdown
 
@@ -167,7 +168,7 @@ Each camera is supervised by its own thread:
 mamoru.py
   ├─ Config loader       env file → Config (cameras, durations, FFmpeg args)
   ├─ Main thread         signal handling, starts/joins threads, exit status
-  ├─ Disk guard thread   checks free space every second, maintains low-disk flag
+  ├─ Quota monitor       prunes old recordings to enforce the directory size limit
   └─ One thread per camera
        └─ Current FFmpeg child process (one process per segment)
             ├─ stderr reader thread (redacts and logs output)
@@ -179,7 +180,7 @@ The design is intentionally small:
 - No third-party Python dependencies.
 - Instead of keeping one long-lived FFmpeg process with the `segment` muxer, Python starts one time-limited FFmpeg process per segment. When the process exits, the file is closed; reconnect and restart logic both reduce to "start FFmpeg again".
 - No uploading, copy queues, upload retries, integrity verifier, database, web UI, remote API, or daemon service. A separate program is expected to sync the output directory.
-- Old recordings are not deleted automatically.
+- The recordings size limit only deletes completed `.mkv` files; other content in `RECORDINGS_DIR` is retained.
 
 ## Tests
 
@@ -197,10 +198,10 @@ Coverage includes:
 - percent-encoding of special characters in credentials (`@`, `*`, `:`, spaces, `!`, `$`) while preserving existing `%HH` escapes;
 - log redaction for configured and arbitrary RTSP URLs with credentials;
 - file names containing the camera identifier and timestamp, with collision avoidance;
-- low-disk warnings, recovery, and disk check errors;
+- oldest-recording cleanup, active-file protection, and unlimited-size mode;
 - automatic restart after an unexpected FFmpeg exit, plus stderr redaction;
 - SIGTERM graceful shutdown with the current segment finalized and the process exiting cleanly;
-- low disk space during an active segment: the current segment is finalized, recording pauses, and resumes after space recovers.
+- the recordings limit being reached during an active segment: the current segment is finalized, recording pauses, and resumes after cleanup.
 
 The implementation was also verified end-to-end with real components (Python 3.14.11, FFmpeg 9.1, MediaMTX v1.23.0 as a local RTSP server publishing a test H.264+AAC stream):
 
@@ -225,5 +226,4 @@ ffprobe recordings/camera-01/*.mkv
 
 - Each camera keeps one FFmpeg process running while recording. This is not a persistent background service; stopping the process/terminal stops recording.
 - Segment boundaries use FFmpeg's `-t`, and each segment reconnects to RTSP, so there can be a short gap between segments.
-- There is no disk cleanup policy. Reaching `DISK_MIN_FREE_MB` pauses recording until space is freed externally.
-- There is no multi-instance coordination. Do not run multiple `mamoru` instances writing to the same camera directory.
+- There is no multi-instance coordination; quota accounting is scoped to one `mamoru` process, so do not run multiple instances writing to the same camera directory.

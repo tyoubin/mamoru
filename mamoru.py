@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -25,7 +26,7 @@ MIB = 1024 * 1024
 
 DEFAULT_SEGMENT_SECONDS = 300
 DEFAULT_RECONNECT_SECONDS = 3.0
-DEFAULT_DISK_MIN_FREE_MB = 500
+DEFAULT_RECORDINGS_MAX_SIZE_MB = 500
 DEFAULT_RECORDINGS_DIR = "./recordings"
 DEFAULT_FFMPEG_BIN = "ffmpeg"
 DEFAULT_FFMPEG_INPUT_ARGS = "-rtsp_transport tcp -timeout 10000000"
@@ -72,7 +73,7 @@ _ENCODER_ERROR_HINTS = (
 
 REQUIRED_STOP_TIMEOUT = 15  # seconds to let FFmpeg finalize a segment
 FORCED_STOP_TIMEOUT = 5  # seconds after SIGTERM before SIGKILL
-DISK_CHECK_INTERVAL = 1.0
+RECORDINGS_CHECK_INTERVAL = 1.0
 
 
 class ConfigError(Exception):
@@ -91,7 +92,7 @@ class Config:
     recordings_dir: Path
     segment_seconds: int
     reconnect_seconds: float
-    disk_min_free_mb: int
+    recordings_max_size_mb: int
     ffmpeg_bin: str
     ffmpeg_input_args: list[str]
     ffmpeg_output_args: list[str]
@@ -103,7 +104,7 @@ SCALAR_KEYS = {
     "RECORDINGS_DIR",
     "SEGMENT_SECONDS",
     "RECONNECT_SECONDS",
-    "DISK_MIN_FREE_MB",
+    "RECORDINGS_MAX_SIZE_MB",
     "FFMPEG_BIN",
     "FFMPEG_INPUT_ARGS",
     "FFMPEG_OUTPUT_ARGS",
@@ -361,9 +362,9 @@ def load_config(config_path: Optional[Path]) -> Config:
         "RECONNECT_SECONDS",
         values.get("RECONNECT_SECONDS", str(DEFAULT_RECONNECT_SECONDS)).strip(),
     )
-    disk_min_free_mb = _nonnegative_int(
-        "DISK_MIN_FREE_MB",
-        values.get("DISK_MIN_FREE_MB", str(DEFAULT_DISK_MIN_FREE_MB)).strip(),
+    recordings_max_size_mb = _nonnegative_int(
+        "RECORDINGS_MAX_SIZE_MB",
+        values.get("RECORDINGS_MAX_SIZE_MB", str(DEFAULT_RECORDINGS_MAX_SIZE_MB)).strip(),
     )
     ffmpeg_bin = values.get("FFMPEG_BIN", DEFAULT_FFMPEG_BIN).strip()
     if not ffmpeg_bin:
@@ -390,7 +391,7 @@ def load_config(config_path: Optional[Path]) -> Config:
         recordings_dir=recordings_dir,
         segment_seconds=segment_seconds,
         reconnect_seconds=reconnect_seconds,
-        disk_min_free_mb=disk_min_free_mb,
+        recordings_max_size_mb=recordings_max_size_mb,
         ffmpeg_bin=ffmpeg_bin,
         ffmpeg_input_args=_split_args("FFMPEG_INPUT_ARGS", input_raw),
         ffmpeg_output_args=ffmpeg_output_args,
@@ -568,53 +569,107 @@ def next_output_path(out_dir: Path, camera_name: str, now: Optional[datetime] = 
     return candidate
 
 
-class DiskGuard:
-    """Monitors free disk space and exposes a low-space flag for all workers."""
+class RecordingQuota:
+    """Keeps the recordings directory within a configured size limit."""
 
-    def __init__(self, path: Path, min_free_mb: int, logger: logging.Logger = LOG):
+    def __init__(self, path: Path, max_size_mb: int, logger: logging.Logger = LOG):
         self.path = path
-        self.min_free_mb = min_free_mb
-        self.min_free_bytes = min_free_mb * MIB
+        self.max_size_mb = max_size_mb
+        self.max_size_bytes = max_size_mb * MIB
         self.logger = logger
-        self._low = threading.Event()
+        self._over_limit = threading.Event()
+        self._active_paths: set[Path] = set()
         self._lock = threading.Lock()
 
-    def is_low(self) -> bool:
-        return self._low.is_set()
+    def is_over_limit(self) -> bool:
+        return self._over_limit.is_set()
+
+    def register_active(self, path: Path) -> None:
+        with self._lock:
+            self._active_paths.add(path)
+
+    def unregister_active(self, path: Path) -> None:
+        with self._lock:
+            self._active_paths.discard(path)
 
     def check(self) -> bool:
-        """Refresh disk state. Returns True when recording should be paused."""
-        try:
-            free = shutil.disk_usage(self.path).free
-        except OSError as exc:
-            with self._lock:
-                if not self._low.is_set():
-                    self.logger.error("unable to check free disk space (%s); pausing recording", exc)
-                    self._low.set()
-            return True
+        """Remove oldest completed recordings; return True if still over limit."""
+        if self.max_size_mb == 0:
+            self._over_limit.clear()
+            return False
 
-        free_mib = free / MIB
         with self._lock:
-            if free < self.min_free_bytes:
-                if not self._low.is_set():
-                    self.logger.warning(
-                        "low disk space: %.1f MiB free, below threshold %d MiB; pausing recording",
-                        free_mib,
-                        self.min_free_mb,
+            total_bytes = 0
+            recordings: list[tuple[int, Path, int]] = []
+            scan_errors: list[OSError] = []
+            for root, _, filenames in os.walk(self.path, onerror=scan_errors.append):
+                for filename in filenames:
+                    file_path = Path(root) / filename
+                    try:
+                        if file_path.is_symlink():
+                            continue
+                        stat_result = file_path.stat()
+                    except OSError as exc:
+                        scan_errors.append(exc)
+                        break
+                    if not stat.S_ISREG(stat_result.st_mode):
+                        continue
+                    size = stat_result.st_size
+                    total_bytes += size
+                    if file_path.suffix.lower() == ".mkv" and file_path not in self._active_paths:
+                        recordings.append((stat_result.st_mtime_ns, file_path, size))
+                if scan_errors:
+                    break
+
+            if scan_errors:
+                exc = scan_errors[0]
+                if not self._over_limit.is_set():
+                    self.logger.error(
+                        "unable to check recordings size (%s); pausing recording", exc
                     )
-                    self._low.set()
+                    self._over_limit.set()
                 return True
-            if self._low.is_set():
-                self.logger.info(
-                    "disk space recovered: %.1f MiB free; resuming recording", free_mib
+
+            recordings.sort()
+            for _, file_path, size in recordings:
+                if total_bytes <= self.max_size_bytes:
+                    break
+                try:
+                    file_path.unlink()
+                except OSError as exc:
+                    self.logger.error(
+                        "unable to remove old recording %s: %s", file_path, exc
+                    )
+                    continue
+                total_bytes -= size
+                self.logger.warning(
+                    "recordings limit exceeded; removed oldest recording: %s", file_path
                 )
-                self._low.clear()
+
+            if total_bytes > self.max_size_bytes:
+                if not self._over_limit.is_set():
+                    self.logger.warning(
+                        "recordings directory remains over limit: %d bytes used, limit %d MiB; "
+                        "pausing recording",
+                        total_bytes,
+                        self.max_size_mb,
+                    )
+                    self._over_limit.set()
+                return True
+
+            if self._over_limit.is_set():
+                self.logger.info(
+                    "recordings directory is within limit again: %d bytes used, limit %d MiB",
+                    total_bytes,
+                    self.max_size_mb,
+                )
+                self._over_limit.clear()
             return False
 
     def run(self, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
             self.check()
-            stop_event.wait(DISK_CHECK_INTERVAL)
+            stop_event.wait(RECORDINGS_CHECK_INTERVAL)
 
 
 def _pump_stderr(
@@ -703,7 +758,7 @@ def camera_worker(
     camera: CameraConfig,
     config: Config,
     stop_event: threading.Event,
-    disk_guard: DiskGuard,
+    recording_quota: RecordingQuota,
     redactor: Redactor,
 ) -> None:
     out_dir = config.recordings_dir / camera.name
@@ -713,13 +768,15 @@ def camera_worker(
     encoder_index = 0
 
     while not stop_event.is_set():
-        if disk_guard.is_low():
+        recording_quota.check()
+        if recording_quota.is_over_limit():
             stop_event.wait(0.2)
             continue
 
         output_path = next_output_path(out_dir, camera.name)
         active_encoder = candidates[min(encoder_index, len(candidates) - 1)] if candidates else None
         command = build_ffmpeg_command(config, camera, output_path, video_encoder=active_encoder)
+        recording_quota.register_active(output_path)
         try:
             proc = subprocess.Popen(
                 command,
@@ -738,6 +795,8 @@ def camera_worker(
                 exc,
                 config.reconnect_seconds,
             )
+            recording_quota.unregister_active(output_path)
+            recording_quota.check()
             if stop_event.wait(config.reconnect_seconds):
                 break
             continue
@@ -751,8 +810,8 @@ def camera_worker(
             if stop_event.is_set():
                 stop_reason = "shutdown"
                 break
-            if disk_guard.is_low():
-                stop_reason = "disk"
+            if recording_quota.is_over_limit():
+                stop_reason = "quota"
                 break
             time.sleep(0.1)
 
@@ -760,19 +819,23 @@ def camera_worker(
             if stop_reason == "shutdown":
                 log.info("gracefully stopping current segment: %s", output_path.name)
             else:
-                log.info("low disk space; stopping current segment: %s", output_path.name)
+                log.info("recordings limit exceeded; stopping current segment: %s", output_path.name)
             stop_ffmpeg(proc, log)
             stderr_thread.join(timeout=2.0)
+            recording_quota.unregister_active(output_path)
             _remove_empty_file(output_path, log)
             if stop_reason == "shutdown":
                 log.info("segment closed: %s", output_path.name)
                 break
-            log.info("current segment closed; waiting for disk space to recover")
+            recording_quota.check()
+            log.info("current segment closed; checking recordings limit")
             continue
 
         returncode = proc.returncode
         stderr_thread.join(timeout=2.0)
+        recording_quota.unregister_active(output_path)
         _remove_empty_file(output_path, log)
+        recording_quota.check()
 
         if returncode == 0:
             log.info("segment completed: %s", output_path.name)
@@ -821,7 +884,9 @@ def run_recorder(config: Config) -> int:
         return 1
 
     redactor = Redactor(camera.url for camera in config.cameras)
-    disk_guard = DiskGuard(config.recordings_dir, config.disk_min_free_mb)
+    recording_quota = RecordingQuota(
+        config.recordings_dir, config.recordings_max_size_mb
+    )
     stop_event = threading.Event()
     received_signal: list[str] = []
 
@@ -845,30 +910,30 @@ def run_recorder(config: Config) -> int:
         )
     LOG.info(
         "starting recording: cameras=%s, output_dir=%s, segment=%d s, "
-        "reconnect_interval=%.1f s, disk_threshold=%d MiB, "
+        "reconnect_interval=%.1f s, recordings_limit=%d MiB, "
         "video_encoder=%s, video_quality=%d",
         ", ".join(camera.name for camera in config.cameras),
         config.recordings_dir,
         config.segment_seconds,
         config.reconnect_seconds,
-        config.disk_min_free_mb,
+        config.recordings_max_size_mb,
         encoder_label,
         config.video_quality,
     )
 
-    disk_guard.check()
-    disk_thread = threading.Thread(
-        target=disk_guard.run,
+    recording_quota.check()
+    quota_thread = threading.Thread(
+        target=recording_quota.run,
         args=(stop_event,),
-        name="disk-guard",
+        name="recording-quota",
     )
-    disk_thread.start()
+    quota_thread.start()
 
     camera_threads: list[threading.Thread] = []
     for camera in config.cameras:
         thread = threading.Thread(
             target=camera_worker,
-            args=(camera, config, stop_event, disk_guard, redactor),
+            args=(camera, config, stop_event, recording_quota, redactor),
             name=f"camera-{camera.name}",
         )
         thread.start()
@@ -885,7 +950,7 @@ def run_recorder(config: Config) -> int:
 
     for thread in camera_threads:
         thread.join(timeout=REQUIRED_STOP_TIMEOUT + FORCED_STOP_TIMEOUT + 5)
-    disk_thread.join(timeout=DISK_CHECK_INTERVAL + 2)
+    quota_thread.join(timeout=RECORDINGS_CHECK_INTERVAL + 2)
 
     alive = [thread.name for thread in camera_threads if thread.is_alive()]
     if alive:

@@ -12,7 +12,6 @@ import time
 import unittest
 from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -93,7 +92,7 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
             CAMERA="cam-2=rtsp://192.168.1.11/live"
             RECORDINGS_DIR=./recordings
             RECONNECT_SECONDS=1.5
-            DISK_MIN_FREE_MB=128
+            RECORDINGS_MAX_SIZE_MB=128
             FFMPEG_BIN=/opt/bin/ffmpeg
             FFMPEG_INPUT_ARGS="-rtsp_transport tcp -timeout 10000000"
             FFMPEG_OUTPUT_ARGS="-c copy -map '0:v?' -map 0:a?"
@@ -112,7 +111,7 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
         self.assertEqual(cfg.recordings_dir, (self.tmp_path / "recordings").resolve())
         self.assertEqual(cfg.segment_seconds, 30)
         self.assertEqual(cfg.reconnect_seconds, 1.5)
-        self.assertEqual(cfg.disk_min_free_mb, 128)
+        self.assertEqual(cfg.recordings_max_size_mb, 128)
         self.assertEqual(cfg.ffmpeg_bin, "/opt/bin/ffmpeg")
         self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
         self.assertEqual(cfg.ffmpeg_output_args, ["-c", "copy", "-map", "0:v?", "-map", "0:a?"])
@@ -173,7 +172,7 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
         self.assertEqual(cfg.recordings_dir, (self.tmp_path / "recordings").resolve())
         self.assertEqual(cfg.segment_seconds, 42)
         self.assertEqual(cfg.reconnect_seconds, 3.0)
-        self.assertEqual(cfg.disk_min_free_mb, 500)
+        self.assertEqual(cfg.recordings_max_size_mb, 500)
         self.assertEqual(cfg.ffmpeg_bin, "ffmpeg")
         self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
         # No explicit FFMPEG_OUTPUT_ARGS: the VIDEO_ENCODER profile applies.
@@ -188,6 +187,10 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
     def test_env_sample_matches_default_output_args(self):
         sample = REPO_ROOT / "env.sample"
         entries = dict(mamoru.parse_env_file(sample))
+        self.assertEqual(
+            int(entries["RECORDINGS_MAX_SIZE_MB"]),
+            mamoru.DEFAULT_RECORDINGS_MAX_SIZE_MB,
+        )
         # The sample relies on the built-in VIDEO_ENCODER profiles; the
         # verbatim FFMPEG_OUTPUT_ARGS override is present only as a comment.
         self.assertEqual(entries["VIDEO_ENCODER"], mamoru.DEFAULT_VIDEO_ENCODER)
@@ -211,6 +214,14 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
                 os.environ.pop(key, None)
             cfg = mamoru.load_config(None)
         self.assertEqual(cfg.cameras[0].name, "cam-dot")
+
+    def test_legacy_disk_setting_is_rejected(self):
+        path = self.write_env("CAMERA=cam-1=rtsp://127.0.0.1/live\nDISK_MIN_FREE_MB=64")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            with self.assertRaises(mamoru.ConfigError):
+                mamoru.load_config(path)
 
     def test_errors_do_not_leak_url_or_credentials(self):
         cases = [
@@ -243,7 +254,7 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
             valid_camera + "SEGMENT_SECONDS=0",
             valid_camera + "SEGMENT_SECONDS=abc",
             valid_camera + "RECONNECT_SECONDS=-1",
-            valid_camera + "DISK_MIN_FREE_MB=-5",
+            valid_camera + "RECORDINGS_MAX_SIZE_MB=-5",
             valid_camera + "UNKNOWN_KEY=1",
             valid_camera + "CAMERA=bad name=rtsp://127.0.0.1/live",
             valid_camera + "CAMERA=../escape=rtsp://127.0.0.1/live",
@@ -291,7 +302,7 @@ class UtilityTests(unittest.TestCase):
             recordings_dir=Path("/tmp/recordings"),
             segment_seconds=300,
             reconnect_seconds=3.0,
-            disk_min_free_mb=500,
+            recordings_max_size_mb=500,
             ffmpeg_bin="ffmpeg",
             ffmpeg_input_args=["-rtsp_transport", "tcp"],
             ffmpeg_output_args=["-c", "copy"],
@@ -329,7 +340,7 @@ class UtilityTests(unittest.TestCase):
             recordings_dir=Path("/tmp/recordings"),
             segment_seconds=300,
             reconnect_seconds=3.0,
-            disk_min_free_mb=500,
+            recordings_max_size_mb=500,
             ffmpeg_bin="ffmpeg",
             ffmpeg_input_args=["-rtsp_transport", "tcp"],
             ffmpeg_output_args=[],
@@ -343,38 +354,56 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "copy")
 
 
-class DiskGuardTests(unittest.TestCase):
-    def test_warns_once_and_recovers_with_hysteresis_free(self):
-        logger = mamoru.logging.getLogger("test.disk")
-        guard = mamoru.DiskGuard(Path("/tmp"), 500, logger=logger)
-        low = SimpleNamespace(free=100 * mamoru.MIB)
-        ok = SimpleNamespace(free=1000 * mamoru.MIB)
+class RecordingQuotaTests(unittest.TestCase):
+    def test_deletes_oldest_recordings_until_directory_is_within_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            camera_dir = root / "camera"
+            camera_dir.mkdir()
+            oldest = camera_dir / "oldest.mkv"
+            newest = camera_dir / "newest.mkv"
+            oldest.write_bytes(b"a" * 700_000)
+            newest.write_bytes(b"b" * 700_000)
+            os.utime(oldest, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(newest, ns=(2_000_000_000, 2_000_000_000))
+            logger = mamoru.logging.getLogger("test.recording-quota")
+            quota = mamoru.RecordingQuota(root, 1, logger=logger)
 
-        with mock.patch("mamoru.shutil.disk_usage", return_value=low):
             with self.assertLogs(logger, level="WARNING") as logs:
-                self.assertTrue(guard.check())
-            self.assertTrue(guard.is_low())
-            self.assertEqual(len(logs.output), 1)
-            self.assertTrue(guard.check())
-            self.assertEqual(len(logs.output), 1)
+                self.assertFalse(quota.check())
 
-        with mock.patch("mamoru.shutil.disk_usage", return_value=SimpleNamespace(free=499 * mamoru.MIB)):
-            self.assertTrue(guard.is_low())
-            self.assertTrue(guard.check())
+            self.assertFalse(oldest.exists())
+            self.assertTrue(newest.exists())
+            self.assertTrue(any("oldest.mkv" in line for line in logs.output))
 
-        with mock.patch("mamoru.shutil.disk_usage", return_value=ok):
-            with self.assertLogs(logger, level="INFO") as logs:
-                self.assertFalse(guard.check())
-            self.assertFalse(guard.is_low())
-            self.assertTrue(any("recovered" in line for line in logs.output))
+    def test_active_recording_is_preserved_until_it_can_be_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            active = root / "active.mkv"
+            active.write_bytes(b"a" * (mamoru.MIB + 1))
+            quota = mamoru.RecordingQuota(root, 1)
+            quota.register_active(active)
 
-    def test_disk_usage_error_pauses_recording(self):
-        logger = mamoru.logging.getLogger("test.disk-error")
-        guard = mamoru.DiskGuard(Path("/tmp"), 500, logger=logger)
-        with mock.patch("mamoru.shutil.disk_usage", side_effect=OSError("boom")):
-            with self.assertLogs(logger, level="ERROR"):
-                self.assertTrue(guard.check())
-            self.assertTrue(guard.is_low())
+            with self.assertLogs(mamoru.LOG, level="WARNING"):
+                self.assertTrue(quota.check())
+            self.assertTrue(quota.is_over_limit())
+            self.assertTrue(active.exists())
+
+            quota.unregister_active(active)
+            with self.assertLogs(mamoru.LOG, level="WARNING"):
+                self.assertFalse(quota.check())
+            self.assertFalse(quota.is_over_limit())
+            self.assertFalse(active.exists())
+
+    def test_zero_limit_disables_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recording = root / "recording.mkv"
+            recording.write_bytes(b"recording")
+            quota = mamoru.RecordingQuota(root, 0)
+
+            self.assertFalse(quota.check())
+            self.assertTrue(recording.exists())
 
 
 def _wait_until(predicate, timeout=5.0):
@@ -404,7 +433,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
                 RECORDINGS_DIR=./recordings
                 SEGMENT_SECONDS=300
                 RECONNECT_SECONDS=0.1
-                DISK_MIN_FREE_MB=0
+                RECORDINGS_MAX_SIZE_MB=0
                 """
             ),
             encoding="utf-8",
@@ -487,29 +516,50 @@ class SupervisorIntegrationTests(unittest.TestCase):
         self.assertEqual(calls[-1][calls[-1].index("-bsf:v") + 1], mamoru.TIMESTAMP_FIX_BSF)
         self.assertEqual(calls[-1][calls[-1].index("-bsf:a") + 1], mamoru.TIMESTAMP_FIX_BSF)
 
-    def test_low_disk_prevents_ffmpeg_from_starting(self):
-        # Override the env file threshold through the process environment.
-        proc = self.start_mamoru({"DISK_MIN_FREE_MB": "999999999"})
-        time.sleep(0.8)
-        self.assertIsNone(proc.poll())
-        self.assertFalse(self.fake_log.exists())
+    def test_old_recordings_are_pruned_before_ffmpeg_starts(self):
+        out_dir = self.tmp_path / "recordings" / "cam-test"
+        out_dir.mkdir(parents=True)
+        oldest = out_dir / "cam-test_20261224_100000.mkv"
+        newest = out_dir / "cam-test_20261224_110000.mkv"
+        oldest.write_bytes(b"a" * 700_000)
+        newest.write_bytes(b"b" * 700_000)
+        os.utime(oldest, ns=(1_000_000_000, 1_000_000_000))
+        os.utime(newest, ns=(2_000_000_000, 2_000_000_000))
+
+        proc = self.start_mamoru({"RECORDINGS_MAX_SIZE_MB": "1"})
+        self.assertTrue(_wait_until(lambda: self.fake_log.exists()))
+        calls = [json.loads(line) for line in self.fake_log.read_text().splitlines()]
+        active = Path(calls[0][-1])
+        self.assertTrue(_wait_until(lambda: active.exists()))
+        self.assertFalse(oldest.exists())
+        self.assertTrue(newest.exists())
+
         proc.send_signal(signal.SIGTERM)
         _stdout, stderr = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, msg=stderr)
-        self.assertIn("low disk space", stderr)
-        self.assertFalse(self.fake_log.exists())
+        self.assertEqual(active.read_bytes(), b"partial|finalized")
+        self.assertIn("removed oldest recording", stderr)
 
-    def test_low_disk_during_recording_finalizes_pauses_and_resumes(self):
-        class ToggleGuard:
+    def test_quota_during_recording_finalizes_pauses_and_resumes(self):
+        class ToggleQuota:
             def __init__(self):
-                self.low = threading.Event()
+                self.over_limit = threading.Event()
 
-            def is_low(self):
-                return self.low.is_set()
+            def check(self):
+                return self.over_limit.is_set()
+
+            def is_over_limit(self):
+                return self.over_limit.is_set()
+
+            def register_active(self, _path):
+                pass
+
+            def unregister_active(self, _path):
+                pass
 
         out_dir = self.tmp_path / "recordings" / "cam-test"
         out_dir.mkdir(parents=True)
-        guard = ToggleGuard()
+        quota = ToggleQuota()
         stop_event = threading.Event()
         camera = mamoru.CameraConfig("cam-test", f"rtsp://alice:{self.secret}@127.0.0.1:554/live")
         config = mamoru.Config(
@@ -517,7 +567,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
             recordings_dir=self.tmp_path / "recordings",
             segment_seconds=300,
             reconnect_seconds=0.1,
-            disk_min_free_mb=0,
+            recordings_max_size_mb=0,
             ffmpeg_bin=str(self.script),
             ffmpeg_input_args=["-rtsp_transport", "tcp"],
             ffmpeg_output_args=["-c", "copy"],
@@ -537,7 +587,7 @@ class SupervisorIntegrationTests(unittest.TestCase):
         ):
             thread = threading.Thread(
                 target=mamoru.camera_worker,
-                args=(camera, config, stop_event, guard, redactor),
+                args=(camera, config, stop_event, quota, redactor),
                 name="camera-cam-test",
             )
             thread.start()
@@ -545,13 +595,13 @@ class SupervisorIntegrationTests(unittest.TestCase):
                 self.assertTrue(_wait_until(lambda: len(files()) == 1 and files()[0].read_bytes() == b"partial"))
                 first = files()[0]
 
-                guard.low.set()
+                quota.over_limit.set()
                 self.assertTrue(_wait_until(lambda: first.read_bytes() == b"partial|finalized"))
                 time.sleep(0.4)
                 self.assertEqual(len(files()), 1)
                 self.assertTrue(thread.is_alive())
 
-                guard.low.clear()
+                quota.over_limit.clear()
                 self.assertTrue(_wait_until(lambda: len(files()) == 2 and files()[1].exists()))
                 self.assertEqual(int(self.state.read_text()), 2)
 
