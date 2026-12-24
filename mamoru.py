@@ -29,7 +29,15 @@ DEFAULT_DISK_MIN_FREE_MB = 500
 DEFAULT_RECORDINGS_DIR = "./recordings"
 DEFAULT_FFMPEG_BIN = "ffmpeg"
 DEFAULT_FFMPEG_INPUT_ARGS = "-rtsp_transport tcp -timeout 10000000"
-DEFAULT_FFMPEG_OUTPUT_ARGS = "-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero"
+# RTSP streams occasionally deliver packets with an unset PTS. The setts
+# bitstream filter (FFmpeg 4.4+) fills the PTS from DTS before muxing so
+# Matroska does not warn about missing timestamps. Commas are escaped for
+# FFmpeg's filter parser; single quotes keep them intact through shlex.split().
+TIMESTAMP_FIX_BSF = r"setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)"
+DEFAULT_FFMPEG_OUTPUT_ARGS = (
+    "-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero "
+    f"-bsf:v '{TIMESTAMP_FIX_BSF}' -bsf:a '{TIMESTAMP_FIX_BSF}'"
+)
 
 REQUIRED_STOP_TIMEOUT = 15  # seconds to let FFmpeg finalize a segment
 FORCED_STOP_TIMEOUT = 5  # seconds after SIGTERM before SIGKILL

@@ -5,7 +5,7 @@
 ## Requirements
 
 - Python 3.8+ (standard library only)
-- FFmpeg (with the RTSP demuxer; uses `ffmpeg` from `PATH` by default)
+- FFmpeg 4.4+ (with the RTSP demuxer and the `setts` bitstream filter; uses `ffmpeg` from `PATH` by default)
 
 ## Quick Start
 
@@ -92,7 +92,7 @@ Parsing rules:
 | `DISK_MIN_FREE_MB` | No | `500` | Pause recording when free disk space falls below this value (MiB); resume automatically after space recovers. |
 | `FFMPEG_BIN` | No | `ffmpeg` | FFmpeg executable path or command name. |
 | `FFMPEG_INPUT_ARGS` | No | `-rtsp_transport tcp -timeout 10000000` | Extra FFmpeg arguments placed before `-i`. `-timeout` is in microseconds. |
-| `FFMPEG_OUTPUT_ARGS` | No | `-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero` | Extra FFmpeg arguments placed after the input and before the output file. Stream copy by default. |
+| `FFMPEG_OUTPUT_ARGS` | No | `-c copy -map 0:v? -map 0:a? -avoid_negative_ts make_zero -bsf:v 'setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)' -bsf:a 'setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)'` | Extra FFmpeg arguments placed after the input and before the output file. Stream copy by default, with timestamp repair on video and audio. |
 
 See [`env.sample`](env.sample) for a complete template.
 
@@ -100,6 +100,7 @@ Notes:
 
 - `CAMERA` lines come only from the env file. Other scalar settings can be overridden by same-named process environment variables.
 - On older FFmpeg builds that use `-stimeout` instead of `-timeout`, adjust `FFMPEG_INPUT_ARGS`.
+- The default `FFMPEG_OUTPUT_ARGS` contains `setts` bitstream filters on video and audio. Some RTSP streams intermittently deliver packets with an unset PTS; these filters replace a missing PTS with the packet's DTS before muxing, preventing noisy and potentially unsupported `Timestamps are unset in a packet` warnings from FFmpeg. If you override `FFMPEG_OUTPUT_ARGS`, keep these two `-bsf` options (and FFmpeg 4.4+). Keep the single quotes around each `setts=...` argument so the comma escapes survive argument splitting.
 - The output extension is fixed to `.mkv`; if you change `FFMPEG_OUTPUT_ARGS`, keep the container compatible with Matroska (or know exactly what you are doing).
 
 ### Special Characters and Passwords in RTSP URLs
@@ -187,6 +188,7 @@ python3 -m unittest discover -s tests -v
 Coverage includes:
 
 - env parsing, defaults, environment-variable overrides, quoting, literal handling of shell metacharacters, and no credential leaks in error messages;
+- default timestamp-repair `setts` bitstream filters on video and audio, including comma escaping and agreement between built-in defaults and `env.sample`;
 - percent-encoding of special characters in credentials (`@`, `*`, `:`, spaces, `!`, `$`) while preserving existing `%HH` escapes;
 - log redaction for configured and arbitrary RTSP URLs with credentials;
 - file names containing the camera identifier and timestamp, with collision avoidance;
@@ -202,6 +204,7 @@ The implementation was also verified end-to-end with real components (Python 3.1
 - Camera disconnect and recovery: stopping the publisher made FFmpeg exit and `mamoru` retried automatically; after restarting the publisher, new playable segments appeared, and the partial segment before the disconnect remained playable.
 - Graceful stop: SIGINT and SIGTERM both exited cleanly (code 0) in about one second, with the in-progress segment finalized and readable by `ffprobe`.
 - Credentials: connection failures with a username/password URL logged only `<rtsp-url>` and never the password. Raw `@`/`*` credentials and percent-encoded credentials both authenticated successfully against MediaMTX.
+- Timestamp repair: repeated parallel recordings from the real test RTSP stream produced valid, decodable segments with zero `Timestamps are unset in a packet` warnings.
 
 To test with a real camera:
 

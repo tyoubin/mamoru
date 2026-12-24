@@ -176,8 +176,35 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
         self.assertEqual(cfg.disk_min_free_mb, 500)
         self.assertEqual(cfg.ffmpeg_bin, "ffmpeg")
         self.assertEqual(cfg.ffmpeg_input_args, ["-rtsp_transport", "tcp", "-timeout", "10000000"])
-        self.assertIn("-c", cfg.ffmpeg_output_args)
-        self.assertIn("copy", cfg.ffmpeg_output_args)
+        self.assertEqual(
+            cfg.ffmpeg_output_args,
+            [
+                "-c",
+                "copy",
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-bsf:v",
+                mamoru.TIMESTAMP_FIX_BSF,
+                "-bsf:a",
+                mamoru.TIMESTAMP_FIX_BSF,
+            ],
+        )
+        self.assertEqual(
+            mamoru.TIMESTAMP_FIX_BSF,
+            r"setts=pts=if(lt(PTS\,-1000000000000000)\,DTS\,PTS)",
+        )
+
+    def test_env_sample_matches_default_output_args(self):
+        sample = REPO_ROOT / "env.sample"
+        entries = dict(mamoru.parse_env_file(sample))
+        self.assertEqual(
+            mamoru._split_args("FFMPEG_OUTPUT_ARGS", entries["FFMPEG_OUTPUT_ARGS"]),
+            mamoru._split_args("FFMPEG_OUTPUT_ARGS", mamoru.DEFAULT_FFMPEG_OUTPUT_ARGS),
+        )
 
     def test_default_config_prefers_env_then_dotenv(self):
         env_path = self.write_env("CAMERA=cam-env=rtsp://127.0.0.1/live\nRECORDINGS_DIR=./from-env", "env")
@@ -428,6 +455,8 @@ class SupervisorIntegrationTests(unittest.TestCase):
         calls = [json.loads(line) for line in self.fake_log.read_text().splitlines()]
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][calls[0].index("-i") + 1], f"rtsp://alice:{self.secret}@127.0.0.1:554/live")
+        self.assertEqual(calls[-1][calls[-1].index("-bsf:v") + 1], mamoru.TIMESTAMP_FIX_BSF)
+        self.assertEqual(calls[-1][calls[-1].index("-bsf:a") + 1], mamoru.TIMESTAMP_FIX_BSF)
 
     def test_low_disk_prevents_ffmpeg_from_starting(self):
         # Override the env file threshold through the process environment.
