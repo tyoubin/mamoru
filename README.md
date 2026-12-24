@@ -1,6 +1,6 @@
 # mamoru — Lightweight RTSP Recorder
 
-`mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to record camera streams into a local directory; by default it re-encodes video with a hardware HEVC encoder in constant-quality mode (falling back to software) and stream-copies audio. It performs no uploading, and it needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
+`mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to record camera streams into a local directory; by default it re-encodes video with a hardware HEVC encoder when available (falling back to software), tags HEVC output as `hvc1`, and encodes audio as AAC at 48 kbit/s. It performs no uploading, and it needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
 
 ## Requirements
 
@@ -87,7 +87,7 @@ Parsing rules:
 | `RECORDINGS_MAX_SIZE_MB` | No | `500` | Maximum total size (MiB) of regular files under `RECORDINGS_DIR`. Oldest completed `.mov` recordings are deleted as needed; existing `.mp4` and `.mkv` recordings can also be pruned. `0` disables the limit. |
 | `FFMPEG_BIN` | No | `ffmpeg` | FFmpeg executable path or command name. |
 | `FFMPEG_INPUT_ARGS` | No | `-rtsp_transport tcp -timeout 10000000` | Extra FFmpeg arguments placed before `-i`. `-timeout` is in microseconds. |
-| `VIDEO_ENCODER` | No | `auto` | `auto` prefers hardware HEVC (VideoToolbox on macOS; NVENC/QSV/AMF/VAAPI on Windows/Linux) and falls back to `libx265`/`libx264` (or `libx264` if needed). `copy` stream-copies video without re-encoding. Any FFmpeg encoder name may also be given. |
+| `VIDEO_ENCODER` | No | `auto` | `auto` tries VideoToolbox on macOS; NVENC/QSV/AMF on Windows; and NVENC/QSV/VAAPI/V4L2 M2M on Linux, then falls back to `libx265`/`libx264`. `copy` stream-copies video without re-encoding. Any FFmpeg encoder name may also be given. |
 | `VIDEO_QUALITY` | No | `55` | Constant-quality level from `1` to `100` (higher is better). VideoToolbox uses it as `-q:v`; CRF/CQ/QP encoders map it to `0`-`51` (`55` maps to `27`). Lower for smaller files, raise for more detail. |
 | `FFMPEG_OUTPUT_ARGS` | No | unset (encoder profiles apply) | Advanced override: when set, these arguments are passed verbatim instead of the `VIDEO_ENCODER` profiles (with no automatic encoder fallback). Include the `setts` bitstream filters if needed. |
 
@@ -149,6 +149,7 @@ Each camera is supervised by its own thread:
 - Each camera worker sends SIGINT to its own FFmpeg process so FFmpeg finishes the current MOV and closes the file. It waits up to 15 seconds.
 - Only if FFmpeg is still running does it escalate to SIGTERM (5 more seconds) and finally SIGKILL.
 - The short in-progress segment is finalized and remains playable after shutdown.
+- Windows caveat: graceful SIGINT forwarding has not been verified there and may not let FFmpeg finalize the active MOV cleanly.
 
 ### Credential Protection
 
