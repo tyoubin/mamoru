@@ -48,6 +48,12 @@ FAKE_FFMPEG = textwrap.dedent(
 
     output.write_bytes(b"partial")
 
+    if mode == "complete":
+        time.sleep(float(os.environ.get("FAKE_COMPLETE_SECONDS", "0.05")))
+        with output.open("ab") as fh:
+            fh.write(b"|finalized")
+        sys.exit(0)
+
     running = True
 
     def on_sigint(signum, frame):
@@ -248,6 +254,47 @@ class ConfigTests(TempCwdMixin, unittest.TestCase):
             mamoru.load_config(raw_hash_path)
         self.assertNotIn("Secret", str(ctx.exception))
 
+    def test_backup_destination_parsing_and_validation(self):
+        valid = self.write_env(
+            "CAMERA=cam-1=rtsp://127.0.0.1/live\n"
+            "BACKUP_DESTINATION='backup@192.168.1.100:/srv/mamoru/'\n"
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(valid)
+        self.assertEqual(cfg.backup_destination, "backup@192.168.1.100:/srv/mamoru/")
+
+        default_path = self.write_env(
+            "CAMERA=cam-1=rtsp://127.0.0.1/live\n", "env-default"
+        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in mamoru.SCALAR_KEYS:
+                os.environ.pop(key, None)
+            cfg = mamoru.load_config(default_path)
+        self.assertIsNone(cfg.backup_destination)
+
+        for bad_destination in (
+            "backup@192.168.1.100:/srv/mamoru",
+            "/srv/mamoru",
+            "-oProxyCommand=evil/",
+        ):
+            path = self.write_env(
+                "CAMERA=cam-1=rtsp://127.0.0.1/live\n"
+                f"BACKUP_DESTINATION={bad_destination}\n"
+            )
+            with self.subTest(destination=bad_destination):
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    for key in mamoru.SCALAR_KEYS:
+                        os.environ.pop(key, None)
+                    with self.assertRaises(mamoru.ConfigError):
+                        mamoru.load_config(path)
+
+    def test_env_sample_documents_backup_destination_and_ssh_keys(self):
+        sample = (REPO_ROOT / "env.sample").read_text(encoding="utf-8")
+        self.assertIn("BACKUP_DESTINATION", sample)
+        self.assertIn("ssh-keygen", sample)
+
     def test_invalid_settings_and_unknown_key(self):
         valid_camera = "CAMERA=cam-1=rtsp://127.0.0.1/live\n"
         bad_contents = [
@@ -315,6 +362,79 @@ class UtilityTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-t") + 1], "300")
         self.assertEqual(cmd[-4:], ["-c", "copy", "-n", "/tmp/out.mov"])
 
+
+    def test_backup_runs_rsync_with_recordings_dir_and_no_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            recordings_dir = Path(tmp) / "recordings"
+            (recordings_dir / "cam-test").mkdir(parents=True)
+            (recordings_dir / "cam-test" / "cam-test_20261224_080000.mov").write_bytes(
+                b"segment"
+            )
+            config = mamoru.Config(
+                cameras=[],
+                recordings_dir=recordings_dir,
+                segment_seconds=300,
+                reconnect_seconds=3.0,
+                recordings_max_size_mb=500,
+                ffmpeg_bin="ffmpeg",
+                ffmpeg_input_args=[],
+                ffmpeg_output_args=[],
+                backup_destination="backup@192.168.1.100:/srv/mamoru/",
+            )
+            logger = mamoru.logging.getLogger("test.backup")
+            completed = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(mamoru.subprocess, "run", return_value=completed) as run:
+                self.assertTrue(mamoru.backup_recordings(config, logger))
+            command = run.call_args.args[0]
+            self.assertEqual(
+                command,
+                ["rsync", "-a", str(recordings_dir), "backup@192.168.1.100:/srv/mamoru/"],
+            )
+            self.assertFalse(any("delete" in arg for arg in command))
+
+    def test_backup_manager_coalesces_requests_while_rsync_is_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = mamoru.Config(
+                cameras=[],
+                recordings_dir=Path(tmp),
+                segment_seconds=300,
+                reconnect_seconds=3.0,
+                recordings_max_size_mb=500,
+                ffmpeg_bin="ffmpeg",
+                ffmpeg_input_args=[],
+                ffmpeg_output_args=[],
+                backup_destination="backup@192.168.1.100:/srv/mamoru/",
+            )
+            manager = mamoru.BackupManager(config)
+            started = threading.Event()
+            release = threading.Event()
+            calls = []
+
+            def fake_backup(_config, _logger):
+                calls.append(1)
+                if len(calls) == 1:
+                    started.set()
+                    release.wait(timeout=5)
+                return True
+
+            with mock.patch.object(
+                mamoru, "backup_recordings", side_effect=fake_backup
+            ):
+                manager.start()
+                try:
+                    manager.request()
+                    self.assertTrue(started.wait(timeout=5))
+                    manager.request()
+                    manager.request()
+                    manager.request()
+                    self.assertEqual(len(calls), 1)
+                    release.set()
+                    manager.close()
+                finally:
+                    release.set()
+                    manager.close()
+            # All requests during the first run collapse into one follow-up.
+            self.assertEqual(len(calls), 2)
 
     def test_encoders_use_constant_quality_instead_of_average_bitrate(self):
         pre, args = mamoru.build_encoder_args("hevc_videotoolbox", 55)
@@ -503,6 +623,163 @@ class SupervisorIntegrationTests(unittest.TestCase):
         self.assertIn("recording stopped", stderr)
         self.assertTrue(output.name.startswith("cam-test_"))
         self.assertTrue(output.name.endswith(".mov"))
+
+    def test_backup_destination_runs_rsync_for_finalized_segment(self):
+        fake_bin = self.tmp_path / "bin"
+        fake_bin.mkdir()
+        backup_dir = self.tmp_path / "backups"
+        backup_dir.mkdir()
+        rsync_log = self.tmp_path / "rsync.jsonl"
+        rsync_script = fake_bin / "rsync"
+        rsync_script.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json
+                import os
+                import shutil
+                import sys
+                from pathlib import Path
+
+                args = sys.argv[1:]
+                with Path(os.environ["FAKE_RSYNC_LOG"]).open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(args) + "\\n")
+                source = Path(args[-2])
+                destination = Path(args[-1])
+                shutil.copytree(
+                    source,
+                    destination / source.name,
+                    dirs_exist_ok=True,
+                )
+                """
+            ),
+            encoding="utf-8",
+        )
+        rsync_script.chmod(
+            rsync_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        )
+        destination = f"{backup_dir}/"
+        proc = self.start_mamoru(
+            {
+                "BACKUP_DESTINATION": destination,
+                "FAKE_RSYNC_LOG": str(rsync_log),
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+        )
+        self.assertTrue(_wait_until(lambda: self.output_file() and self.output_file().exists()))
+        output = self.output_file()
+
+        proc.send_signal(signal.SIGTERM)
+        _stdout, stderr = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, msg=stderr)
+        self.assertEqual(output.read_bytes(), b"partial|finalized")
+        self.assertTrue(_wait_until(lambda: rsync_log.exists()))
+        calls = [json.loads(line) for line in rsync_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        recordings_dir = self.tmp_path / "recordings"
+        self.assertEqual(
+            calls[0],
+            ["-a", str(recordings_dir.resolve()), destination],
+        )
+        self.assertFalse(any("delete" in arg for arg in calls[0]))
+        backup_file = backup_dir / "recordings" / "cam-test" / output.name
+        self.assertTrue(backup_file.exists())
+        self.assertEqual(backup_file.read_bytes(), b"partial|finalized")
+        self.assertIn("recordings backed up", stderr)
+
+    def test_slow_backup_does_not_block_recording_and_coalesces_runs(self):
+        fake_bin = self.tmp_path / "bin"
+        fake_bin.mkdir()
+        backup_dir = self.tmp_path / "backups"
+        backup_dir.mkdir()
+        rsync_log = self.tmp_path / "rsync.jsonl"
+        rsync_lock = self.tmp_path / "rsync.lock"
+        rsync_concurrent = self.tmp_path / "rsync.concurrent"
+        rsync_script = fake_bin / "rsync"
+        rsync_script.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json
+                import os
+                import shutil
+                import sys
+                import time
+                from pathlib import Path
+
+                args = sys.argv[1:]
+                log_path = Path(os.environ["FAKE_RSYNC_LOG"])
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"event": "start", "args": args}) + "\\n")
+                lock_path = Path(os.environ["FAKE_RSYNC_LOCK"])
+                acquired = False
+                try:
+                    lock_path.mkdir()
+                    acquired = True
+                except FileExistsError:
+                    Path(os.environ["FAKE_RSYNC_CONCURRENT"]).write_text("1")
+                time.sleep(float(os.environ.get("FAKE_RSYNC_SECONDS", "0.8")))
+                source = Path(args[-2])
+                destination = Path(args[-1])
+                shutil.copytree(source, destination / source.name, dirs_exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"event": "end", "args": args}) + "\\n")
+                if acquired:
+                    lock_path.rmdir()
+                """
+            ),
+            encoding="utf-8",
+        )
+        rsync_script.chmod(
+            rsync_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        )
+        destination = f"{backup_dir}/"
+        proc = self.start_mamoru(
+            {
+                "BACKUP_DESTINATION": destination,
+                "FAKE_MODE": "complete",
+                "FAKE_COMPLETE_SECONDS": "0.05",
+                "FAKE_RSYNC_LOG": str(rsync_log),
+                "FAKE_RSYNC_LOCK": str(rsync_lock),
+                "FAKE_RSYNC_CONCURRENT": str(rsync_concurrent),
+                "FAKE_RSYNC_SECONDS": "0.8",
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            }
+        )
+        # Recording keeps producing segments while the first rsync is sleeping.
+        self.assertTrue(
+            _wait_until(
+                lambda: self.state.exists() and int(self.state.read_text()) >= 3,
+                timeout=5,
+            )
+        )
+        proc.send_signal(signal.SIGTERM)
+        _stdout, stderr = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, msg=stderr)
+        self.assertFalse(rsync_concurrent.exists(), "rsync calls overlapped")
+        self.assertTrue(_wait_until(lambda: rsync_log.exists()))
+        events = [json.loads(line) for line in rsync_log.read_text().splitlines()]
+        starts = [event for event in events if event["event"] == "start"]
+        ends = [event for event in events if event["event"] == "end"]
+        self.assertGreaterEqual(len(starts), 2)
+        self.assertEqual(len(starts), len(ends))
+        active = 0
+        max_active = 0
+        for event in events:
+            if event["event"] == "start":
+                active += 1
+                max_active = max(max_active, active)
+            else:
+                active -= 1
+        self.assertEqual(max_active, 1)
+        self.assertEqual(active, 0)
+        backup_files = list(
+            (backup_dir / "recordings" / "cam-test").glob("cam-test_*.mov")
+        )
+        self.assertTrue(backup_files)
+        for backup_file in backup_files:
+            self.assertTrue(backup_file.read_bytes().endswith(b"|finalized"))
+        self.assertIn("waiting for pending rsync backups", stderr)
 
     def test_abnormal_exit_restarts_and_redacts_ffmpeg_stderr(self):
         proc = self.start_mamoru({"FAKE_MODE": "fail_once"})

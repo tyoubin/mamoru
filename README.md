@@ -1,11 +1,12 @@
 # mamoru — Lightweight RTSP Recorder
 
-`mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to record camera streams into a local directory; by default it re-encodes video with a hardware HEVC encoder when available (falling back to software), tags HEVC output as `hvc1`, and encodes audio as AAC at 48 kbit/s. It performs no uploading, and it needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
+`mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to record camera streams into a local directory; by default it re-encodes video with a hardware HEVC encoder when available (falling back to software), tags HEVC output as `hvc1`, and encodes audio as AAC at 48 kbit/s. When `BACKUP_DESTINATION` is set, it also syncs `RECORDINGS_DIR` to that rsync destination after each finalized segment. It needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
 
 ## Requirements
 
 - Python 3.8+ (standard library only)
 - FFmpeg 4.4+ (with the RTSP demuxer and the `setts` bitstream filter; uses `ffmpeg` from `PATH` by default)
+- Optional: `rsync` in `PATH`, required only when `BACKUP_DESTINATION` is configured
 
 ## Quick Start
 
@@ -85,6 +86,7 @@ Parsing rules:
 | `SEGMENT_SECONDS` | No | `300` | Segment length in seconds (positive integer). Default is 5 minutes. |
 | `RECONNECT_SECONDS` | No | `3` | Delay before retrying after FFmpeg exits unexpectedly. |
 | `RECORDINGS_MAX_SIZE_MB` | No | `500` | Maximum total size (MiB) of regular files under `RECORDINGS_DIR`. Oldest completed `.mov` recordings are deleted as needed; existing `.mp4` and `.mkv` recordings can also be pruned. `0` disables the limit. |
+| `BACKUP_DESTINATION` | No | unset | Optional rsync destination for backups. Must end with `/` (for example `backup@192.168.1.100:/srv/mamoru/`). When set, `rsync -a` syncs `RECORDINGS_DIR` there after every finalized segment. Configure key-based SSH authentication first for SSH destinations. |
 | `FFMPEG_BIN` | No | `ffmpeg` | FFmpeg executable path or command name. |
 | `FFMPEG_INPUT_ARGS` | No | `-rtsp_transport tcp -timeout 10000000` | Extra FFmpeg arguments placed before `-i`. `-timeout` is in microseconds. |
 | `VIDEO_ENCODER` | No | `auto` | `auto` tries VideoToolbox on macOS; NVENC/QSV/AMF on Windows; and NVENC/QSV/VAAPI/V4L2 M2M on Linux, then falls back to `libx265`/`libx264`. `copy` stream-copies video without re-encoding. Any FFmpeg encoder name may also be given. |
@@ -143,6 +145,20 @@ Each camera is supervised by its own thread:
 - Other files count toward the limit but are not deleted; if they keep the directory over limit, remove them or increase the limit.
 - Set `RECORDINGS_MAX_SIZE_MB=0` to disable size management.
 
+### Optional Rsync Backup
+
+- Set `BACKUP_DESTINATION` to an rsync destination ending with `/`, for example `backup@192.168.1.100:/srv/mamoru/`. Values without a trailing `/` are rejected at startup.
+- Before using an SSH destination, configure key-based SSH authentication for the account running `mamoru` so `rsync` never prompts for a password. Create a key if needed with `ssh-keygen -t ed25519`, copy it with `ssh-copy-id backup@192.168.1.100`, and verify with `ssh backup@192.168.1.100 true`.
+- `rsync` must be available in `PATH` when `BACKUP_DESTINATION` is set; `mamoru` exits with an error at startup otherwise.
+- After every finalized segment closes (normal completion, graceful close, or quota pause), `mamoru` requests `rsync -a <RECORDINGS_DIR> <BACKUP_DESTINATION>`. Syncing the whole directory lets rsync decide incrementally which files still need transfer instead of forcing a per-segment upload.
+- Backups run asynchronously in a single background worker, so slow `rsync` transfers never block FFmpeg from starting the next segment. Only one `rsync` runs at a time across all cameras.
+- If another segment finishes while an `rsync` is still running, the request is marked pending rather than starting a second concurrent process. When the current `rsync` finishes, one follow-up sync runs to bring the destination up to date; multiple completions during the same run collapse into that single follow-up, keeping the queue bounded.
+- On graceful shutdown, after camera workers finish their segments, `mamoru` waits for the in-flight backup and any pending follow-up sync before exiting.
+- `rsync` is invoked without `--delete`. Recordings pruned from the local directory by `RECORDINGS_MAX_SIZE_MB` therefore remain on the backup destination.
+- With the default directory name, files appear under `<BACKUP_DESTINATION>/recordings/<camera-name>/`.
+- Backup failures are logged and do not stop recording; there is no retry queue.
+- Local directories (also ending with `/`) work as destinations as well.
+
 ### Graceful Shutdown
 
 - On SIGINT or SIGTERM, a shared stop flag is set.
@@ -165,6 +181,7 @@ mamoru.py
   ├─ Config loader       env file → Config (cameras, durations, FFmpeg args)
   ├─ Main thread         signal handling, starts/joins threads, exit status
   ├─ Quota monitor       prunes old recordings to enforce the directory size limit
+  ├─ Backup worker       serializes/coalesces async rsync backups (when configured)
   └─ One thread per camera
        └─ Current FFmpeg child process (one process per segment)
             ├─ stderr reader thread (redacts and logs output)
@@ -175,7 +192,7 @@ The design is intentionally small:
 
 - No third-party Python dependencies.
 - Instead of keeping one long-lived FFmpeg process with the `segment` muxer, Python starts one time-limited FFmpeg process per segment. When the process exits, the file is closed; reconnect and restart logic both reduce to "start FFmpeg again".
-- No uploading, copy queues, upload retries, integrity verifier, database, web UI, remote API, or daemon service. A separate program is expected to sync the output directory.
+- No upload queues, retries, integrity verifier, database, web UI, remote API, or daemon service. Optional backups use one background worker running serialized/coalesced `rsync -a` calls over `RECORDINGS_DIR` when `BACKUP_DESTINATION` is set; otherwise a separate program is expected to sync the output directory.
 - The recordings size limit only deletes completed `.mov` and legacy `.mp4`/`.mkv` recordings; other content in `RECORDINGS_DIR` is retained.
 
 ## Tests

@@ -29,6 +29,7 @@ DEFAULT_RECONNECT_SECONDS = 3.0
 DEFAULT_RECORDINGS_MAX_SIZE_MB = 500
 DEFAULT_RECORDINGS_DIR = "./recordings"
 DEFAULT_FFMPEG_BIN = "ffmpeg"
+DEFAULT_RSYNC_BIN = "rsync"
 DEFAULT_FFMPEG_INPUT_ARGS = "-rtsp_transport tcp -timeout 10000000"
 # RTSP streams occasionally deliver packets with an unset PTS. The setts
 # bitstream filter (FFmpeg 4.4+) fills the PTS from DTS before muxing.
@@ -76,6 +77,7 @@ _ENCODER_ERROR_HINTS = (
 REQUIRED_STOP_TIMEOUT = 15  # seconds to let FFmpeg finalize a segment
 FORCED_STOP_TIMEOUT = 5  # seconds after SIGTERM before SIGKILL
 RECORDINGS_CHECK_INTERVAL = 1.0
+_RSYNC_LOCK = threading.Lock()
 
 
 class ConfigError(Exception):
@@ -100,6 +102,7 @@ class Config:
     ffmpeg_output_args: list[str]
     video_encoder: str = DEFAULT_VIDEO_ENCODER
     video_quality: int = DEFAULT_VIDEO_QUALITY
+    backup_destination: Optional[str] = None
 
 
 SCALAR_KEYS = {
@@ -112,6 +115,7 @@ SCALAR_KEYS = {
     "FFMPEG_OUTPUT_ARGS",
     "VIDEO_ENCODER",
     "VIDEO_QUALITY",
+    "BACKUP_DESTINATION",
 }
 KNOWN_KEYS = SCALAR_KEYS | {"CAMERA"}
 CAMERA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -388,6 +392,22 @@ def load_config(config_path: Optional[Path]) -> Config:
     else:
         ffmpeg_output_args = []
 
+    backup_destination: Optional[str] = None
+    if "BACKUP_DESTINATION" in values:
+        candidate = values["BACKUP_DESTINATION"].strip()
+        if candidate:
+            if not candidate.endswith("/"):
+                raise ConfigError(
+                    "BACKUP_DESTINATION must be an rsync destination ending with '/'"
+                )
+            if candidate.startswith("-"):
+                raise ConfigError("BACKUP_DESTINATION cannot start with '-'")
+            if any(ord(char) < 0x20 or ord(char) == 0x7F for char in candidate):
+                raise ConfigError(
+                    "BACKUP_DESTINATION contains control characters"
+                )
+            backup_destination = candidate
+
     return Config(
         cameras=cameras,
         recordings_dir=recordings_dir,
@@ -399,6 +419,7 @@ def load_config(config_path: Optional[Path]) -> Config:
         ffmpeg_output_args=ffmpeg_output_args,
         video_encoder=video_encoder,
         video_quality=video_quality,
+        backup_destination=backup_destination,
     )
 
 
@@ -563,6 +584,99 @@ def build_ffmpeg_command(
         "-n",
         str(output_path),
     ]
+
+
+def build_rsync_command(recordings_dir: Path, destination: str) -> list[str]:
+    # Sync the whole recordings directory without --delete so rsync skips
+    # files already backed up, while local quota pruning never removes remote
+    # recordings.
+    return [DEFAULT_RSYNC_BIN, "-a", str(recordings_dir), destination]
+
+
+def backup_recordings(config: Config, logger: logging.Logger) -> bool:
+    """Sync RECORDINGS_DIR to BACKUP_DESTINATION after a segment is finalized."""
+    destination = config.backup_destination
+    if not destination or not config.recordings_dir.exists():
+        return True
+
+    command = build_rsync_command(config.recordings_dir, destination)
+    with _RSYNC_LOCK:
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError as exc:
+            logger.error(
+                "unable to start rsync backup for %s: %s", config.recordings_dir, exc
+            )
+            return False
+
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        logger.warning(
+            "rsync backup failed for %s (code %s): %s",
+            config.recordings_dir,
+            result.returncode,
+            detail or "no error output",
+        )
+        return False
+
+    logger.info(
+        "recordings backed up: %s -> %s", config.recordings_dir, destination
+    )
+    return True
+
+
+class BackupManager:
+    """Runs at most one rsync at a time and coalesces overlapping requests.
+
+    Segment completions only mark a backup as pending and return immediately,
+    so a slow rsync never blocks recording. Requests arriving while rsync is
+    running collapse into one follow-up sync of the latest RECORDINGS_DIR state.
+    """
+
+    def __init__(self, config: Config, logger: logging.Logger = LOG):
+        self.config = config
+        self.logger = logger
+        self._condition = threading.Condition()
+        self._pending = False
+        self._closing = False
+        self._thread = threading.Thread(
+            target=self._run, name="rsync-backup", daemon=True
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def request(self) -> None:
+        with self._condition:
+            if self._closing:
+                return
+            self._pending = True
+            self._condition.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while not self._pending and not self._closing:
+                    self._condition.wait()
+                if self._closing and not self._pending:
+                    return
+                self._pending = False
+            backup_recordings(self.config, self.logger)
+
+    def close(self) -> None:
+        with self._condition:
+            self._closing = True
+            self._condition.notify_all()
+        if self._thread.is_alive():
+            self._thread.join()
 
 
 def next_output_path(out_dir: Path, camera_name: str, now: Optional[datetime] = None) -> Path:
@@ -770,9 +884,20 @@ def camera_worker(
     stop_event: threading.Event,
     recording_quota: RecordingQuota,
     redactor: Redactor,
+    backup_manager: Optional[BackupManager] = None,
 ) -> None:
     out_dir = config.recordings_dir / camera.name
     log = logging.getLogger(f"mamoru.{camera.name}")
+    owned_backup_manager: Optional[BackupManager] = None
+    if config.backup_destination and backup_manager is None:
+        owned_backup_manager = BackupManager(config, log)
+        owned_backup_manager.start()
+        backup_manager = owned_backup_manager
+
+    def request_backup() -> None:
+        if backup_manager is not None:
+            backup_manager.request()
+
     # Explicit FFMPEG_OUTPUT_ARGS is used verbatim with no encoder fallback.
     candidates = [] if config.ffmpeg_output_args else encoder_candidates(config.video_encoder)
     encoder_index = 0
@@ -836,7 +961,9 @@ def camera_worker(
             _remove_empty_file(output_path, log)
             if stop_reason == "shutdown":
                 log.info("segment closed: %s", output_path.name)
+                request_backup()
                 break
+            request_backup()
             recording_quota.check()
             log.info("current segment closed; checking recordings limit")
             continue
@@ -845,11 +972,14 @@ def camera_worker(
         stderr_thread.join(timeout=2.0)
         recording_quota.unregister_active(output_path)
         _remove_empty_file(output_path, log)
-        recording_quota.check()
 
         if returncode == 0:
             log.info("segment completed: %s", output_path.name)
+            request_backup()
+            recording_quota.check()
             continue
+
+        recording_quota.check()
 
         if stop_event.is_set():
             break
@@ -877,6 +1007,8 @@ def camera_worker(
         if stop_event.wait(config.reconnect_seconds):
             break
 
+    if owned_backup_manager is not None:
+        owned_backup_manager.close()
     log.info("recording worker stopped")
 
 
@@ -891,6 +1023,13 @@ def run_recorder(config: Config) -> int:
 
     if shutil.which(config.ffmpeg_bin) is None:
         LOG.error("ffmpeg executable not found: %s", config.ffmpeg_bin)
+        return 1
+
+    if config.backup_destination and shutil.which(DEFAULT_RSYNC_BIN) is None:
+        LOG.error(
+            "rsync executable not found (required by BACKUP_DESTINATION): %s",
+            DEFAULT_RSYNC_BIN,
+        )
         return 1
 
     redactor = Redactor(camera.url for camera in config.cameras)
@@ -930,6 +1069,16 @@ def run_recorder(config: Config) -> int:
         encoder_label,
         config.video_quality,
     )
+    backup_manager: Optional[BackupManager] = None
+    if config.backup_destination:
+        LOG.info(
+            "rsync backup enabled: source=%s, destination=%s "
+            "(async, serialized, coalesced, no --delete)",
+            config.recordings_dir,
+            config.backup_destination,
+        )
+        backup_manager = BackupManager(config)
+        backup_manager.start()
 
     recording_quota.check()
     quota_thread = threading.Thread(
@@ -943,7 +1092,14 @@ def run_recorder(config: Config) -> int:
     for camera in config.cameras:
         thread = threading.Thread(
             target=camera_worker,
-            args=(camera, config, stop_event, recording_quota, redactor),
+            args=(
+                camera,
+                config,
+                stop_event,
+                recording_quota,
+                redactor,
+                backup_manager,
+            ),
             name=f"camera-{camera.name}",
         )
         thread.start()
@@ -960,6 +1116,9 @@ def run_recorder(config: Config) -> int:
 
     for thread in camera_threads:
         thread.join(timeout=REQUIRED_STOP_TIMEOUT + FORCED_STOP_TIMEOUT + 5)
+    if backup_manager is not None:
+        LOG.info("waiting for pending rsync backups to finish...")
+        backup_manager.close()
     quota_thread.join(timeout=RECORDINGS_CHECK_INTERVAL + 2)
 
     alive = [thread.name for thread in camera_threads if thread.is_alive()]
