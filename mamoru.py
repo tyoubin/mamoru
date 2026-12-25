@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import os
 import re
 import shlex
@@ -51,7 +52,7 @@ VIDEO_QUALITY_MAX = 100
 # seekable. Rate control is constant quality (not an average bitrate target),
 # so static scenes spend far fewer bits while moving subjects stay sharp.
 ENCODER_GOP = 150
-VIDEO_ENCODER_RE = re.compile(r"^[A-Za-z0-9_]+$")
+VIDEO_ENCODER_RE = re.compile(r"^[A-Za-z0-9_]+\Z")
 # Substrings (lowercased) marking an FFmpeg encoder/device failure, as opposed
 # to an RTSP/network failure. Used to fall back to the next encoder candidate.
 _ENCODER_ERROR_HINTS = (
@@ -118,7 +119,7 @@ SCALAR_KEYS = {
     "BACKUP_DESTINATION",
 }
 KNOWN_KEYS = SCALAR_KEYS | {"CAMERA"}
-CAMERA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+CAMERA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 RTSP_URL_RE = re.compile(r"(?i)rtsps?://[^\s\"'<>]+")
 RTSP_SCHEME_RE = re.compile(r"(?i)^(rtsps?)://(.*)$", re.DOTALL)
 HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
@@ -167,9 +168,9 @@ def _parse_config_value(raw_value: str, path: Path, lineno: int, key: str) -> st
 def parse_env_file(path: Path) -> list[tuple[str, str]]:
     """Parse a small KEY=VALUE env file without executing it as shell."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise ConfigError(f"Unable to read config file {path}: {exc.strerror or exc}") from exc
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Unable to read config file {path}: {exc}") from exc
 
     entries: list[tuple[str, str]] = []
     for lineno, raw in enumerate(lines, 1):
@@ -218,8 +219,8 @@ def _positive_float(name: str, raw: str) -> float:
         value = float(raw)
     except ValueError as exc:
         raise ConfigError(f"{name} must be a number") from exc
-    if value <= 0:
-        raise ConfigError(f"{name} must be greater than 0")
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{name} must be a positive finite number")
     return value
 
 

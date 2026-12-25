@@ -49,7 +49,16 @@ FAKE_FFMPEG = textwrap.dedent(
     output.write_bytes(b"partial")
 
     if mode == "complete":
-        time.sleep(float(os.environ.get("FAKE_COMPLETE_SECONDS", "0.05")))
+        # SIGINT finalizes the segment just like real FFmpeg does.
+        interrupted = [False]
+
+        def on_sigint(signum, frame):
+            interrupted[0] = True
+
+        signal.signal(signal.SIGINT, on_sigint)
+        deadline = time.monotonic() + float(os.environ.get("FAKE_COMPLETE_SECONDS", "0.05"))
+        while not interrupted[0] and time.monotonic() < deadline:
+            time.sleep(0.01)
         with output.open("ab") as fh:
             fh.write(b"|finalized")
         sys.exit(0)
@@ -577,6 +586,9 @@ class SupervisorIntegrationTests(unittest.TestCase):
 
     def start_mamoru(self, extra_env=None):
         env = os.environ.copy()
+        # Ambient mamoru settings must not change what these tests exercise.
+        for key in mamoru.SCALAR_KEYS:
+            env.pop(key, None)
         env.update(
             {
                 "FFMPEG_BIN": str(self.script),
