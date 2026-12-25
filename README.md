@@ -102,7 +102,7 @@ Notes:
 - The built-in video encoder profiles use constant-quality rate control rather than an average bitrate target. A static scene therefore spends few bits, while moving people get the bits they need to stay sharp. Resolution and frame rate are preserved. HEVC encoder output is tagged `hvc1`; `VIDEO_ENCODER=copy` retains its source video tag. Audio is encoded to AAC at 48 kbit/s. The profiles also keep the `setts` bitstream filters on video and audio: some RTSP streams intermittently deliver packets with an unset PTS, and the filters replace a missing PTS with the packet's DTS before muxing, preventing noisy and potentially unsupported `Timestamps are unset in a packet` warnings from FFmpeg.
 - If `FFMPEG_OUTPUT_ARGS` is set, it replaces the encoder profiles completely (including the `hvc1` tag, AAC encoding, and `setts` filters). Keep those two `-bsf` options (and FFmpeg 4.4+) when overriding; set `-c:a aac -b:a 48k` for AAC audio, and add `-tag:v hvc1` when the output video is HEVC. The single quotes around each `setts=...` argument preserve the comma escapes through argument splitting.
 - The output extension is fixed to `.mov`; if you change `FFMPEG_OUTPUT_ARGS`, keep the codecs compatible with QuickTime MOV. Add `-movflags +faststart` to the override to put the completed file's index at the start.
-- `VIDEO_ENCODER` accepts `auto`, `copy`, or an FFmpeg encoder name (letters, digits, underscores). A failed hardware encoder triggers automatic fallback to the next candidate for that camera. `VIDEO_QUALITY` is ignored when `VIDEO_ENCODER=copy`, and both settings have no effect when `FFMPEG_OUTPUT_ARGS` is set.
+- `VIDEO_ENCODER` accepts `auto`, `copy`, or an FFmpeg encoder name (letters, digits, underscores). A failed hardware encoder triggers automatic fallback to the next candidate for that camera. `VIDEO_QUALITY` is ignored when `VIDEO_ENCODER=copy`, and both settings have no effect when `FFMPEG_OUTPUT_ARGS` is set. Leaving `FFMPEG_OUTPUT_ARGS` unset or empty uses the `VIDEO_ENCODER` profiles; setting it empty in the process environment can clear an override from the env file.
 
 ### Special Characters and Passwords in RTSP URLs
 
@@ -136,6 +136,7 @@ Each camera is supervised by its own thread:
 3. If FFmpeg exits unexpectedly (disconnect, network timeout, camera reboot, etc.), log the error and retry after `RECONNECT_SECONDS`.
 4. A failure or stall of one camera affects only its own thread; other cameras keep recording.
 5. Empty 0-byte files left by failed launches are removed; non-empty partial segments are kept.
+6. A camera directory deleted while `mamoru` is running is recreated before the next segment. If `RECORDINGS_DIR` itself disappears, recording pauses until that directory exists again (it is not recreated automatically, in case it is an unmounted volume).
 
 ### Recordings Size Limit
 
@@ -153,7 +154,7 @@ Each camera is supervised by its own thread:
 - After every finalized segment closes (normal completion, graceful close, or quota pause), `mamoru` requests `rsync -a <RECORDINGS_DIR> <BACKUP_DESTINATION>`. Syncing the whole directory lets rsync decide incrementally which files still need transfer instead of forcing a per-segment upload.
 - Backups run asynchronously in a single background worker, so slow `rsync` transfers never block FFmpeg from starting the next segment. Only one `rsync` runs at a time across all cameras.
 - If another segment finishes while an `rsync` is still running, the request is marked pending rather than starting a second concurrent process. When the current `rsync` finishes, one follow-up sync runs to bring the destination up to date; multiple completions during the same run collapse into that single follow-up, keeping the queue bounded.
-- On graceful shutdown, after camera workers finish their segments, `mamoru` waits for the in-flight backup and any pending follow-up sync before exiting.
+- On graceful shutdown, after camera workers finish their segments, `mamoru` waits up to 30 seconds for the in-flight backup and any pending follow-up sync before exiting. If `rsync` is still running after that, it logs an error and exits instead of blocking shutdown indefinitely.
 - `rsync` is invoked without `--delete`. Recordings pruned from the local directory by `RECORDINGS_MAX_SIZE_MB` therefore remain on the backup destination.
 - With the default directory name, files appear under `<BACKUP_DESTINATION>/recordings/<camera-name>/`.
 - Backup failures are logged and do not stop recording; there is no retry queue.
@@ -213,7 +214,9 @@ Coverage includes:
 - file names containing the camera identifier and timestamp, with collision avoidance;
 - oldest-recording cleanup, active-file protection, and unlimited-size mode;
 - automatic restart after an unexpected FFmpeg exit, plus stderr redaction;
+- encoder fallback classification (encoder-context and initialization errors only) and recovery when a camera directory is removed;
 - SIGTERM graceful shutdown with the current segment finalized and the process exiting cleanly;
+- backup worker survival after unexpected exceptions and bounded shutdown wait;
 - the recordings limit being reached during an active segment: the current segment is finalized, recording pauses, and resumes after cleanup.
 
 The implementation was also verified end-to-end with real components (Python 3.14.11, FFmpeg 9.1, MediaMTX v1.23.0 as a local RTSP server publishing a test H.264+AAC stream):

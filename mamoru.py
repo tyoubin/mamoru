@@ -60,23 +60,19 @@ _ENCODER_ERROR_HINTS = (
     "error selecting an encoder",
     "encoder not found",
     "error initializing output stream",
+    "failed to initialize output stream",
+    "error while opening encoder",
     "failed to initialize encoder",
     "could not open codec",
     "cannot open codec",
     "failed to open codec",
     "device creation failed",
     "failed to create device",
-    "videotoolbox",
-    "nvenc",
-    "qsv",
-    "vaapi",
-    "v4l2m2m",
-    "libx265",
-    "libx264",
 )
 
 REQUIRED_STOP_TIMEOUT = 15  # seconds to let FFmpeg finalize a segment
 FORCED_STOP_TIMEOUT = 5  # seconds after SIGTERM before SIGKILL
+BACKUP_CLOSE_TIMEOUT = 30  # seconds to wait for in-flight rsync on shutdown
 RECORDINGS_CHECK_INTERVAL = 1.0
 _RSYNC_LOCK = threading.Lock()
 
@@ -547,11 +543,19 @@ def build_encoder_args(encoder: str, quality: int) -> tuple[list[str], list[str]
 
 
 def _looks_like_encoder_failure(stderr_lines: list[str], encoder: str) -> bool:
-    """True when captured FFmpeg stderr indicates an encoder/device failure."""
+    """True when captured FFmpeg stderr indicates an encoder/device failure.
+
+    The encoder name only counts in FFmpeg's ``[encoder @ address]`` log
+    context; a stray mention in an unrelated RTSP or output-file message must
+    not trigger a permanent encoder downgrade.
+    """
     needle = encoder.lower()
+    encoder_context = f"[{needle} @"
     for line in stderr_lines:
         lowered = line.lower()
-        if needle in lowered or any(hint in lowered for hint in _ENCODER_ERROR_HINTS):
+        if encoder_context in lowered or any(
+            hint in lowered for hint in _ENCODER_ERROR_HINTS
+        ):
             return True
     return False
 
@@ -670,14 +674,23 @@ class BackupManager:
                 if self._closing and not self._pending:
                     return
                 self._pending = False
-            backup_recordings(self.config, self.logger)
+            try:
+                backup_recordings(self.config, self.logger)
+            except Exception:
+                # Keep the worker alive so later requests can still back up.
+                self.logger.exception("unexpected error while running rsync backup")
 
     def close(self) -> None:
         with self._condition:
             self._closing = True
             self._condition.notify_all()
         if self._thread.is_alive():
-            self._thread.join()
+            self._thread.join(timeout=BACKUP_CLOSE_TIMEOUT)
+            if self._thread.is_alive():
+                self.logger.error(
+                    "rsync backup still running after %d seconds; exiting without waiting",
+                    BACKUP_CLOSE_TIMEOUT,
+                )
 
 
 def next_output_path(out_dir: Path, camera_name: str, now: Optional[datetime] = None) -> Path:
@@ -774,8 +787,9 @@ class RecordingQuota:
             if total_bytes > self.max_size_bytes:
                 if not self._over_limit.is_set():
                     self.logger.warning(
-                        "recordings directory remains over limit: %d bytes used, limit %d MiB; "
-                        "pausing recording",
+                        "recordings directory %s remains over limit: %d bytes used, "
+                        "limit %d MiB; pausing recording",
+                        self.path,
                         total_bytes,
                         self.max_size_mb,
                     )
@@ -902,11 +916,38 @@ def camera_worker(
     # Explicit FFMPEG_OUTPUT_ARGS is used verbatim with no encoder fallback.
     candidates = [] if config.ffmpeg_output_args else encoder_candidates(config.video_encoder)
     encoder_index = 0
+    missing_recordings_dir_reported = False
 
     while not stop_event.is_set():
         recording_quota.check()
         if recording_quota.is_over_limit():
             stop_event.wait(0.2)
+            continue
+
+        # Do not recreate RECORDINGS_DIR itself: it may be an unmounted volume.
+        if not config.recordings_dir.is_dir():
+            if not missing_recordings_dir_reported:
+                log.error(
+                    "recordings directory is missing: %s; waiting for it to reappear",
+                    config.recordings_dir,
+                )
+                missing_recordings_dir_reported = True
+            if stop_event.wait(config.reconnect_seconds):
+                break
+            continue
+        missing_recordings_dir_reported = False
+        try:
+            # Recreate a camera directory removed while mamoru is running.
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log.error(
+                "unable to create camera directory %s: %s; retrying in %.1f seconds",
+                out_dir,
+                exc,
+                config.reconnect_seconds,
+            )
+            if stop_event.wait(config.reconnect_seconds):
+                break
             continue
 
         output_path = next_output_path(out_dir, camera.name)

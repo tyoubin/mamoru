@@ -312,7 +312,17 @@ class EncoderEdgeCaseTests(unittest.TestCase):
     def test_looks_like_encoder_failure(self):
         self.assertTrue(mamoru._looks_like_encoder_failure(["Unknown encoder 'hevc_nvenc'"], "hevc_nvenc"))
         self.assertTrue(mamoru._looks_like_encoder_failure(["Device creation failed"], "hevc_vaapi"))
-        self.assertTrue(mamoru._looks_like_encoder_failure(["rtsp connection failed: mycustom"], "mycustom"))
+        self.assertTrue(
+            mamoru._looks_like_encoder_failure(
+                ["[mycustom @ 0x1] Cannot open encoder"], "mycustom"
+            )
+        )
+        self.assertFalse(mamoru._looks_like_encoder_failure(["rtsp connection failed: mycustom"], "mycustom"))
+        self.assertFalse(
+            mamoru._looks_like_encoder_failure(
+                ["RTSP warning mentioning libx265 in a URL"], "libx265"
+            )
+        )
         self.assertFalse(mamoru._looks_like_encoder_failure(["Connection timed out"], "hevc_nvenc"))
         self.assertFalse(mamoru._looks_like_encoder_failure([], "hevc_nvenc"))
 
@@ -484,6 +494,61 @@ class BackupEdgeCaseTests(unittest.TestCase):
             manager.close()
         backup.assert_not_called()
 
+    def test_worker_survives_unexpected_backup_exception(self):
+        config = make_config(backup_destination="backup@host:/srv/")
+        manager = mamoru.BackupManager(config)
+        calls = []
+        entered = threading.Event()
+        done = threading.Event()
+
+        def flaky(_config, _logger):
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                raise RuntimeError("boom")
+            done.set()
+            return True
+
+        with mock.patch.object(mamoru, "backup_recordings", side_effect=flaky):
+            with self.assertLogs(mamoru.LOG, level="ERROR") as logs:
+                manager.start()
+                manager.request()
+                self.assertTrue(entered.wait(2))
+                manager.request()
+                self.assertTrue(done.wait(2))
+                manager.close()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(
+            any("unexpected error while running rsync backup" in line for line in logs.output)
+        )
+
+    def test_close_bounds_wait_for_hung_backup(self):
+        config = make_config(backup_destination="backup@host:/srv/")
+        manager = mamoru.BackupManager(config)
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked(_config, _logger):
+            started.set()
+            release.wait(2)
+            return True
+
+        with mock.patch.object(mamoru, "BACKUP_CLOSE_TIMEOUT", 0.05):
+            with mock.patch.object(mamoru, "backup_recordings", side_effect=blocked):
+                manager.start()
+                manager.request()
+                self.assertTrue(started.wait(2))
+                try:
+                    with self.assertLogs(mamoru.LOG, level="ERROR") as logs:
+                        manager.close()
+                    self.assertTrue(
+                        any("still running after" in line for line in logs.output)
+                    )
+                finally:
+                    release.set()
+                    manager._thread.join(timeout=2)
+        self.assertFalse(manager._thread.is_alive())
+
 
 class ProcessControlEdgeCaseTests(unittest.TestCase):
     def test_stop_ffmpeg_noop_when_already_exited(self):
@@ -645,16 +710,17 @@ class CameraWorkerEdgeCaseTests(unittest.TestCase):
         self.assertEqual(encoders, ["hevc_videotoolbox", "hevc_videotoolbox"])
 
     def test_custom_output_args_have_no_encoder_fallback(self):
-        config = make_config(
-            ffmpeg_output_args=["-c", "copy", "-bsf:v", mamoru.TIMESTAMP_FIX_BSF],
-        )
-
         def side_effect(call_no, cmd, stop_event):
             if call_no >= 2:
                 stop_event.set()
             return FakeProc(returncode=1, stderr_text="Unknown encoder 'libx265'\n")
 
-        commands = self.run_worker_with_popen_side_effect(side_effect, config=config)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = make_config(
+                recordings_dir=Path(tmp),
+                ffmpeg_output_args=["-c", "copy", "-bsf:v", mamoru.TIMESTAMP_FIX_BSF],
+            )
+            commands = self.run_worker_with_popen_side_effect(side_effect, config=config)
         self.assertEqual(len(commands), 2)
         self.assertNotIn("-c:v", commands[0])
         self.assertEqual(commands[0][-4:], commands[1][-4:])
@@ -681,6 +747,32 @@ class CameraWorkerEdgeCaseTests(unittest.TestCase):
                     )
             self.assertEqual(len(calls), 2)
             self.assertEqual(quota._active_paths, set())
+
+    def test_removed_camera_directory_is_recreated_before_next_segment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            camera = mamoru.CameraConfig("cam-test", "rtsp://127.0.0.1/live")
+            config = make_config(cameras=[camera], recordings_dir=root)
+            quota = mamoru.RecordingQuota(root, 0)
+            stop_event = threading.Event()
+            out_dir = root / "cam-test"
+            seen = []
+
+            def popen(cmd, **_kwargs):
+                seen.append((cmd, out_dir.is_dir()))
+                if len(seen) == 1:
+                    shutil.rmtree(out_dir)
+                    return FakeProc(returncode=1, stderr_text="Connection timed out\n")
+                stop_event.set()
+                return FakeProc(returncode=0)
+
+            with mock.patch.object(mamoru.subprocess, "Popen", side_effect=popen):
+                mamoru.camera_worker(
+                    camera, config, stop_event, quota, mamoru.Redactor([camera.url])
+                )
+            self.assertEqual([exists for _, exists in seen], [True, True])
+            self.assertTrue(seen[0][0][-1].startswith(str(out_dir)))
+            self.assertTrue(seen[1][0][-1].startswith(str(out_dir)))
 
     def test_next_output_path_multiple_collisions(self):
         with tempfile.TemporaryDirectory() as tmp:
