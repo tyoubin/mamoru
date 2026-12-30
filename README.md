@@ -1,5 +1,11 @@
 # mamoru — Lightweight RTSP Recorder
 
+<!-- stance:anthropic:start -->
+[![Stance: No Anthropic](https://img.shields.io/badge/stance-no--anthropic-d93025?style=flat)](https://github.com/tyoubin/stance)
+
+This project remains under its standard open-source license — but I explicitly boycott Anthropic. [Read my full stance and primary sources →](https://github.com/tyoubin/stance)
+<!-- stance:anthropic:end -->
+
 `mamoru` is a small, on-demand RTSP recorder that runs as a single process. It launches FFmpeg to record camera streams into a local directory; by default it re-encodes video with a hardware HEVC encoder when available (falling back to software), tags HEVC output as `hvc1`, and encodes audio as AAC at 48 kbit/s. When `BACKUP_DESTINATION` is set, it also syncs `RECORDINGS_DIR` to that rsync destination after each finalized segment. It needs no database, web UI, remote API, or background daemon. When stopped, it asks the active FFmpeg process to finalize the current segment before exiting.
 
 ## Requirements
